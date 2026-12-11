@@ -3983,13 +3983,27 @@ jobs:
       - name: Run the tests
         run: flutter test
 
+      # One APK that fits every phone. If the build fails, the reason is
+      # printed and also put on the run page as an error, so it can be read
+      # without digging through the whole log.
       - name: Build the APK
-        run: flutter build apk --release --split-per-abi --build-number=${{ github.run_number }}
+        run: |
+          set -o pipefail
+          if ! flutter build apk --release --build-number=${{ github.run_number }} 2>&1 | tee /tmp/build.log; then
+            echo "----- last 60 lines of the build -----"
+            tail -60 /tmp/build.log
+            REASON=$(grep -iE "error|exception|what went wrong|could not|failed|not found|denied" /tmp/build.log | grep -viE "warning|deprecat" | tail -4 | paste -sd' ' - | cut -c1-900)
+            if [ -z "$REASON" ]; then
+              REASON="see the last lines of the build in the log"
+            fi
+            echo "::error title=The APK build failed::$REASON"
+            exit 1
+          fi
 
       - name: Put the phone APK where it can be downloaded directly
-        run: cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk voiceleaf.apk
+        run: cp build/app/outputs/flutter-apk/app-release.apk voiceleaf.apk
 
-      - name: Hand back the APKs
+      - name: Hand back the APK
         uses: actions/upload-artifact@v4
         with:
           name: voiceleaf-apk
