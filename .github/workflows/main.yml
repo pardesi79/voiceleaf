@@ -3544,26 +3544,79 @@ jobs:
           VOICELEAF_PUBSPEC_YAML
 
           cat > test/widget_test.dart <<'VOICELEAF_TEST_WIDGET_TEST_DART'
-          // These tests run with `flutter test`. They check the pieces that do not need
-          // a phone: the Hindi repairs, the legacy-font table and the page splitting.
+          // Tests for the Hindi work that needs no phone: the legacy-font table
+          // (Kruti Dev, DevLys, Chanakya, Walkman) and the script detectors.
+          //
+          // A legacy font stores Devanagari in Latin slots. To test the table without a
+          // real PDF, the same table is used backwards to write Hindi into those slots,
+          // and the result must come back exactly. That is what catches a broken letter
+          // order, which is the failure this code has had before.
           import 'package:flutter_test/flutter_test.dart';
           import 'package:voiceleaf/legacy_fonts.dart';
 
+          /// Writes Devanagari into a legacy font's Latin slots, using the table
+          /// backwards. Longest Devanagari first, so a conjunct wins over its letters.
+          String encodeLegacy(String deva) {
+            final pairs = <List<String>>[];
+            for (final p in krutiPairs) {
+              if (p[1].isEmpty || p[0].isEmpty) continue;
+              pairs.add([p[1], p[0]]);
+            }
+            pairs.sort((a, b) => b[0].length.compareTo(a[0].length));
+            final out = StringBuffer();
+            var i = 0;
+            while (i < deva.length) {
+              var hit = false;
+              for (final p in pairs) {
+                if (deva.startsWith(p[0], i)) {
+                  out.write(p[1]);
+                  i += p[0].length;
+                  hit = true;
+                  break;
+                }
+              }
+              if (!hit) {
+                out.write(deva[i]);
+                i++;
+              }
+            }
+            return out.toString();
+          }
+
           void main() {
-            test('legacy Kruti Dev codes turn back into Devanagari', () {
-              // "Hkkjr" is "भारत" written in Kruti Dev's Latin slots.
-              final out = legacyToUnicode('Hkkjr');
-              expect(out.contains('भ'), isTrue, reason: 'got: $out');
-              expect(devanagariShare(out) > 0.5, isTrue, reason: 'got: $out');
+            test('a legacy page turns back into the Hindi it came from', () {
+              const samples = <String>[
+                'भारत का संविधान दुनिया का सबसे लंबा लिखित संविधान है।',
+                'क्षेत्र, ज्ञान, श्रीमती, कर्म, सिद्धांत, बुद्धि, पश्चिमी और तर्क।',
+                'हिन्दी भाषा देवनागरी लिपि में लिखी जाती है।',
+                'विद्यार्थी ने अपना गृहकार्य पूरा किया और विद्यालय गया।',
+                'राष्ट्रपति की शक्तियाँ और कर्तव्य संसद के अधीन हैं।',
+              ];
+              for (final s in samples) {
+                final back = legacyToUnicode(encodeLegacy(s));
+                expect(back, s, reason: 'legacy round trip changed the text');
+              }
             });
 
-            test('plain English is not mistaken for a legacy font', () {
-              expect(isLegacyHindiText('The quick brown fox jumps over the lazy dog.'), isFalse);
-              expect(isLegacyHindiText('नमस्ते दुनिया'), isFalse);
+            test('a short word in a legacy font is turned into Devanagari', () {
+              expect(legacyToUnicode('Hkkjr'), 'भारत');
+              expect(devanagariShare(legacyToUnicode('Hkkjr')), greaterThan(0.9));
             });
 
-            test('a legacy Hindi page is recognised as legacy', () {
-              expect(isLegacyHindiText('Hkkjr dk lafo/kku'), isTrue);
+            test('a whole legacy page is recognised as a legacy font', () {
+              expect(isLegacyHindiText('Hkkjr dk lafo/kku ,d lqUnj ns' 'k gS vkSj ge lcds gSa'),
+                  isTrue);
+            });
+
+            test('English and real Devanagari are never mistaken for a legacy font', () {
+              expect(isLegacyHindiText('The quick brown fox jumps over the lazy dog and runs'), isFalse);
+              expect(isLegacyHindiText('नमस्ते दुनिया यह एक सुंदर देश है और हम सबके हैं'), isFalse);
+            });
+
+            test('Latin share tells an unconverted page from a converted one', () {
+              expect(latinShare('The quick brown fox'), greaterThan(0.8));
+              expect(latinShare('नमस्ते दुनिया'), 0.0);
+              expect(devanagariShare('नमस्ते दुनिया'), greaterThan(0.9));
             });
           }
           VOICELEAF_TEST_WIDGET_TEST_DART
