@@ -2092,7 +2092,6 @@ jobs:
             ['?k', 'घ'],
             ['?', 'घ्'],
             ['³', 'ङ'],
-            ['pkS', 'चै'],
             ['p', 'च'],
             ['Pk', 'च'],
             ['P', 'च्'],
@@ -2223,6 +2222,8 @@ jobs:
           ];
 
           const String _cons = '\u0915-\u0939\u0958-\u095F';
+          const String _matras = '\u093e-\u094c';
+          const String _marks = '\u0900-\u0903\u093c';
 
           String _walkmanPre(String t) {
             t = t.replaceAllMapped(RegExp(r'o([sSqwkah`\u201a\u00a1]{0,2})Q'), (m) => 'd${m[1]}');
@@ -2235,12 +2236,43 @@ jobs:
           /// chapter and kept only when the score rose.
           String repairLegacyOutput(String t) {
             var s = t;
-            s = s.replaceAll('\u092c\u092c', '\u092c\u093f\u0902');
-            s = s.replaceAll('\u0915\u092a', '\u092a\u093f\u0902');
+            // (Two earlier repairs turned every "बब" into "बिं" and every "कप" into
+            // "पिं". Both sequences are ordinary Hindi - बबूल, कपड़ा, लोकप्रिय - and the
+            // converter now puts those letters right on its own, so the repairs only
+            // spoiled real words and are gone.)
             s = s.replaceAll('\u091c\u093c\u093e', '\u091c\u093c');
             s = s.replaceAll('(', '\u0926\u094d\u0927');
             s = s.replaceAll('\u090b', ';');
             s = s.replaceAll(RegExp(r'\u0924\u094d\u092e\u091a\u0924\u092a\u0926\u091c[\d.]*'), '');
+            return s;
+          }
+
+          /// Legacy fonts type the short-i BEFORE the consonant it belongs to, and the
+          /// reph (र्) AFTER the consonant cluster it sits on. Unicode wants it the other
+          /// way round in both cases.
+          ///
+          /// The old rules only moved a mark when the letter in front of it was not a
+          /// consonant. That is the rare case: in Hindi the short-i nearly always follows
+          /// the previous syllable's consonant, so it was almost never moved and
+          /// "परिचय" came out "पिरचय", "व्यक्ति" came out "व्यिक्त", "चरित्र" came out
+          /// "चिरत्र". When the rule did fire it moved the mark onto the wrong letter,
+          /// which is how "दृष्टिहीन" became "दृषि्टहीन". The reph rule had the same
+          /// fault in the opposite direction and pushed the reph further away, so
+          /// "कार्य" stayed "कायर्" and "वर्णन" stayed "वणर्न".
+          ///
+          /// So each mark is now moved exactly once, in one pass, onto the letters it
+          /// belongs to: the short-i onto the consonant cluster that follows it, the reph
+          /// onto the cluster in front of it.
+          String _reorderLegacy(String t) {
+            // the short-i belongs to the consonant cluster after it
+            var s = t.replaceAllMapped(
+                RegExp('\u093f([$_cons]\u093c?(?:\u094d[$_cons]\u093c?)*)'),
+                (m) => '${m[1]}\u093f');
+            // the reph belongs to the cluster before it, after that cluster's own vowel
+            // sign or nasal mark
+            s = s.replaceAllMapped(
+                RegExp('([$_cons]\u093c?(?:\u094d[$_cons]\u093c?)*[$_matras$_marks]?)\u0930\u094d'),
+                (m) => '\u0930\u094d${m[1]}');
             return s;
           }
 
@@ -2250,18 +2282,7 @@ jobs:
               if (p[0].isEmpty) continue;
               t = t.replaceAll(p[0], p[1]);
             }
-            // the short-i may be written before the anusvara of its own letter
-            t = t.replaceAllMapped(RegExp('\u093f(\u0902)([$_cons])'),
-                (m) => m[2]! + '\u093f' + m[1]!);
-            // The short-i is typed before its letter in a legacy font, but in Unicode it
-            // belongs right after that letter, before any virama that follows it.
-            t = t.replaceAllMapped(
-                RegExp('(?<![$_cons])\u093f([$_cons])'), (m) => m[1]! + '\u093f');
-            // The reph (ra + virama) is typed before the cluster it belongs to; in
-            // Unicode it sits after the letter it follows.
-            t = t.replaceAllMapped(
-                RegExp('(^|[\s\u0964])\u0930\u094d([$_cons][\u093e-\u094c]?(?:\u094d[$_cons][\u093e-\u094c]?)?)'),
-                (m) => m[1]! + m[2]! + '\u0930\u094d');
+            t = _reorderLegacy(t);
             t = t.replaceAllMapped(RegExp('\u090b(?=\\s|\$|[\u0964,;:])'), (m) => ';');
             return repairLegacyOutput(t);
           }
@@ -3720,6 +3741,80 @@ jobs:
           }
           VOICELEAF_TOOL_ACCURACY_DART
 
+          cat > tool/legacy_check.dart <<'VOICELEAF_TOOL_LEGACY_CHECK_DART'
+          // Checks the legacy-font converter against words that are known to go wrong.
+          //
+          // Each case is a word written in a legacy font (Kruti Dev and the fonts that
+          // share its layout) and the Hindi it must come back as. The first five are the
+          // words a real Kruti Dev PDF got wrong in the app's own output: the short-i
+          // came out in the wrong place. The rest cover the reph, which used to stay on
+          // the wrong side of its cluster.
+          //
+          // Run it with: dart run tool/legacy_check.dart
+          import '../lib/legacy_fonts.dart';
+
+          const Map<String, String> cases = <String, String>{
+            'ifjp;': 'परिचय',
+            'n`f"Vghu': 'दृष्टिहीन',
+            'O;fä': 'व्यक्ति',
+            'pfj=': 'चरित्र',
+            'ifjfLFkfr;ksa': 'परिस्थितियों',
+            'dk;Z': 'कार्य',
+            'o.kZu': 'वर्णन',
+            '/keZ': 'धर्म',
+            'deZ': 'कर्म',
+            'vFkZ': 'अर्थ',
+            'ewfrZ': 'मूर्ति',
+            'loZuk\'k': 'सर्वनाश',
+            'Ã";Zk': 'ईर्ष्या',
+            'nqÄZVuk': 'दुर्घटना',
+            'fueZk.k': 'निर्माण',
+            'iqufuZeZk.k': 'पुनर्निर्माण',
+            'fuoZkg': 'निर्वाह',
+            'nhÄZthoh': 'दीर्घजीवी',
+            'fu"d"kZ': 'निष्कर्ष',
+            'foifÙk': 'विपत्ति',
+            'çfrfcac': 'प्रतिबिंब',
+            'vfXunkg': 'अग्निदाह',
+            'çfr\'kks/k': 'प्रतिशोध',
+            'eNfy;k¡': 'मछलियाँ',
+            '/kefd;ksa': 'धमकियों',
+            'nfjærk': 'दरिद्रता',
+            'lfgr': 'सहित',
+            'cfYd': 'बल्कि',
+            'tcfd': 'जबकि',
+            'ftruk': 'जितना',
+            'foijhr': 'विपरीत',
+            'vf/kd': 'अधिक',
+            'jaxÒwfe': 'रंगभूमि',
+            'fLFkfr': 'स्थिति',
+            'çfr': 'प्रति',
+            'vkfFkZd': 'आर्थिक',
+            'lEeku': 'सम्मान',
+            'ifjorZu': 'परिवर्तन',
+            'okLrfod': 'वास्तविक',
+            'fo|ky;': 'विद्यालय',
+            'pkSd': 'चौक',
+            'pSr': 'चैत',
+            'pkSiky': 'चौपाल',
+          };
+
+          void main() {
+            var failed = 0;
+            cases.forEach((legacy, want) {
+              final got = legacyToUnicode(legacy);
+              if (got != want) {
+                failed++;
+                print('WRONG  $legacy  ->  $got  (should be $want)');
+              }
+            });
+            print('${cases.length - failed} of ${cases.length} words converted correctly');
+            if (failed > 0) {
+              throw StateError('$failed word(s) still convert wrongly');
+            }
+          }
+          VOICELEAF_TOOL_LEGACY_CHECK_DART
+
           cat > tool/android/MainActivity.kt <<'VOICELEAF_TOOL_ANDROID_MAINACTIVITY_KT'
           package com.voiceleaf.voiceleaf
 
@@ -4120,6 +4215,13 @@ jobs:
       - name: Run the tests
         run: flutter test
 
+      # The Hindi legacy-font converter is plain Dart, so it is checked on its
+      # own. These are words a real Kruti Dev PDF got wrong in this app: the
+      # short-i landing in the wrong place, the reph left on the wrong side of
+      # its cluster.
+      - name: Check the Hindi legacy-font conversion
+        run: dart run tool/legacy_check.dart
+
       # Some plugins still declare an older Android compileSdk than the Flutter
       # lifecycle plugin now demands (36), and Gradle refuses to build a mix of
       # the two. Their files are raised here, in the local pub cache, which is
@@ -4195,13 +4297,22 @@ jobs:
       - name: Build the APK
         run: |
           set -o pipefail
+          # The version code must never go backwards, or Android refuses to
+          # install the new APK over the one on the phone ("App not installed").
+          # Every build before this one was split per ABI, and Flutter numbers a
+          # split APK as the ABI number times 1000 plus the build number, so the
+          # last build of the old app (run 148, arm64-v8a) is versionCode 2148.
+          # Adding that same 2000 puts this single APK ahead of every old build,
+          # and it still rises by one with each run.
+          BUILD_NUMBER=$(( 2000 + ${{ github.run_number }} ))
+          echo "versionCode will be $BUILD_NUMBER"
           # A fresh runner downloads Gradle and its plugins before it can build
           # anything, and a hiccup there looks exactly like a broken build. Three
           # tries, then the real reason is reported.
           ok=0
           for attempt in 1 2 3; do
             echo "===== build attempt $attempt ====="
-            if flutter build apk --release --build-number=${{ github.run_number }} 2>&1 | tee /tmp/build.log; then
+            if flutter build apk --release --build-number="$BUILD_NUMBER" 2>&1 | tee /tmp/build.log; then
               ok=1
               break
             fi
