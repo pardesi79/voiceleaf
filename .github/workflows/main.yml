@@ -4120,6 +4120,36 @@ jobs:
       - name: Run the tests
         run: flutter test
 
+      # Some plugins still declare an older Android compileSdk than the Flutter
+      # lifecycle plugin now demands (36), and Gradle refuses to build a mix of
+      # the two. Their files are raised here, in the local pub cache, which is
+      # what the old build did and the least invasive place to do it.
+      - name: Raise the plugins' Android SDK level
+        run: |
+          python3 - <<'VOICELEAF_SDK'
+          import glob, os, pathlib, re
+
+          def bump(text):
+              text = re.sub(r"compileSdkVersion\s+(flutter\.compileSdkVersion|\d+)", "compileSdkVersion 36", text)
+              text = re.sub(r"compileSdk\s*=\s*(flutter\.compileSdkVersion|\d+)", "compileSdk = 36", text)
+              text = re.sub(r"compileSdk\s+(flutter\.compileSdkVersion|\d+)", "compileSdk 36", text)
+              return text
+
+          fixed = 0
+          for g in glob.glob(os.path.expanduser("~/.pub-cache/hosted/pub.dev/*/android/build.gradle*")):
+              path = pathlib.Path(g)
+              try:
+                  before = path.read_text()
+              except Exception:
+                  continue
+              after = bump(before)
+              if after != before:
+                  path.write_text(after)
+                  fixed += 1
+                  print("raised", g)
+          print("plugin gradle files raised:", fixed)
+          VOICELEAF_SDK
+
       # The PDF library pdfrx uses downloads its native part from GitHub at
       # build time, inside the Flutter build, and a failure there looks like a
       # compiler error with no message. It is fetched here instead, with a
