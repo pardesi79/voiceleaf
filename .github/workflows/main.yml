@@ -2,9 +2,9 @@
 #
 # BOOTSTRAP BUILD. This workflow still carries the app's source, so that one
 # push fixes the whole repository. The same contents belong in the repository
-# itself (lib/, pubspec.yaml, test/, tool/android/). Once they are there, delete
-# the "Write the source files" step and the "Drop the files this change
-# replaces" step: everything else is then a plain build of the repo.
+# itself (lib/, pubspec.yaml, test/, tool/android/, assets/snd_*.wav). Once they
+# are there, delete the "Write the source files" and "Make the sounds" steps:
+# everything else is then a plain build of the repo.
 #
 # The files below are the finished source, written whole. There are no patches
 # and nothing is rewritten after the fact.
@@ -39,9 +39,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # Pinned to the version this workflow was tested with, so a new stable
+      # release on Flutter's side cannot change the build under us.
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: '3.50.3'
           channel: stable
           cache: true
 
@@ -1474,13 +1477,13 @@ jobs:
                     final rf = File('${tmp.path}/pg_${i}_r.png');
                     await lf.writeAsBytes(lb);
                     await rf.writeAsBytes(rb);
-                    final lt = await _pageText(lf, mode);
-                    final rt = await _pageText(rf, mode);
+                    final lt = await ocrFile(lf, mode);
+                    final rt = await ocrFile(rf, mode);
                     await lf.delete();
                     await rf.delete();
                     text = '$lt\n$rt';
                   } else {
-                    text = await _pageText(f, mode);
+                    text = await ocrFile(f, mode);
                   }
                   await f.delete();
                   onProgress(i - from + 1, total, text.trim().length);
@@ -3955,6 +3958,7 @@ jobs:
               }
           }
           VOICELEAF_TOOL_ANDROID_APP-BUILD_GRADLE_KTS
+
       - name: Put the Android files in place
         run: |
           set -e
@@ -3966,33 +3970,221 @@ jobs:
             echo "ERROR: the signing key android/app/voiceleaf.jks is missing"
             exit 1
           fi
+          # Gradle downloads its plugins from a remote repository on every fresh
+          # runner. When that repository hiccups the build dies on a resolution
+          # error that has nothing to do with this app, so it is asked to retry.
+          cat >> android/gradle.properties <<'GRADLEPROPS'
+          org.gradle.internal.repository.max.retries=8
+          org.gradle.internal.repository.initial.backoff=500
+          GRADLEPROPS
 
       - name: Drop the files this change replaces
         run: |
           # These three carried the engines the app no longer has.
           rm -f lib/drive_ocr.dart lib/progressive_reader.dart lib/glyph_map.dart
 
+      - name: Make the sounds the app plays
+        run: |
+          set -e
+          mkdir -p assets
+          python3 - <<'VOICELEAF_SOUNDS'
+          import math, os, random, struct, wave
+
+          RATE = 44100
+
+          def write_wav(name, samples):
+              os.makedirs('assets', exist_ok=True)
+              path = os.path.join('assets', name)
+              peak = max((abs(s) for s in samples), default=1.0)
+              scale = 0.88 / peak if peak > 0.88 else 1.0
+              with wave.open(path, 'w') as w:
+                  w.setnchannels(1)
+                  w.setsampwidth(2)
+                  w.setframerate(RATE)
+                  w.writeframes(b''.join(
+                      struct.pack('<h', int(max(-1.0, min(1.0, s * scale)) * 32000))
+                      for s in samples
+                  ))
+              print('Generated studio sound:', path, round(len(samples) / RATE, 3), 's')
+
+          def note(freq, dur, amp=0.35, attack=0.008, decay=6.5, harmonics=(1.0, 0.35, 0.12)):
+              n = int(RATE * dur)
+              out = [0.0] * n
+              for i in range(n):
+                  t = i / RATE
+                  env = (t / attack if t < attack else 1.0) * math.exp(-decay * max(0.0, t - attack))
+                  val = 0.0
+                  for h_idx, h_amp in enumerate(harmonics, 1):
+                      val += h_amp * math.sin(2 * math.pi * (freq * h_idx) * t)
+                  out[i] = val * env * amp
+              return out
+
+          def mix_at(canvas, clip, offset_sec):
+              start = int(RATE * offset_sec)
+              while len(canvas) < start + len(clip):
+                  canvas.append(0.0)
+              for i, v in enumerate(clip):
+                  canvas[start + i] += v
+
+          # 1. App Open Sound (Microsoft Fluent / macOS warm rising triad: C5 -> G5 -> E6)
+          def sound_app_open():
+              buf = [0.0] * int(RATE * 0.85)
+              mix_at(buf, note(523.25, 0.70, 0.28, 0.015, 4.2, (1.0, 0.4, 0.15)), 0.00)
+              mix_at(buf, note(783.99, 0.65, 0.26, 0.015, 4.5, (1.0, 0.3, 0.10)), 0.09)
+              mix_at(buf, note(1318.51, 0.60, 0.22, 0.012, 5.0, (1.0, 0.25, 0.08)), 0.18)
+              return buf
+
+          # 2. Page Processing Loop (Apple/Google subtle glass marimba pulse — only plays during active page processing)
+          def sound_working_loop():
+              buf = [0.0] * int(RATE * 1.25)
+              mix_at(buf, note(587.33, 0.22, 0.16, 0.006, 16.0, (1.0, 0.20)), 0.00)
+              mix_at(buf, note(880.00, 0.26, 0.14, 0.006, 14.0, (1.0, 0.15)), 0.14)
+              return buf
+
+          # 3. Action Complete Chime (Apple Pay / Teams crisp major-9th resolution: F5 -> A5 -> C6 -> G6)
+          def sound_complete():
+              buf = [0.0] * int(RATE * 0.92)
+              mix_at(buf, note(698.46, 0.45, 0.26, 0.006, 6.0, (1.0, 0.35, 0.12)), 0.00)
+              mix_at(buf, note(880.00, 0.45, 0.26, 0.006, 6.0, (1.0, 0.35, 0.12)), 0.07)
+              mix_at(buf, note(1046.50, 0.50, 0.28, 0.006, 5.5, (1.0, 0.30, 0.10)), 0.14)
+              mix_at(buf, note(1567.98, 0.65, 0.32, 0.006, 4.2, (1.0, 0.25, 0.08)), 0.22)
+              return buf
+
+          # 4. Translate Background Loop (Soft dual-shimmer ambient wave while translating)
+          def sound_translate_loop():
+              buf = [0.0] * int(RATE * 1.40)
+              mix_at(buf, note(659.25, 0.35, 0.14, 0.015, 10.0, (1.0, 0.25)), 0.00)
+              mix_at(buf, note(987.77, 0.35, 0.12, 0.015, 10.0, (1.0, 0.20)), 0.22)
+              mix_at(buf, note(783.99, 0.35, 0.13, 0.015, 10.0, (1.0, 0.20)), 0.44)
+              return buf
+
+          # 5. Translate Complete Chime (Distinct Google-style crystal double-bell: E5 -> B5 -> E6)
+          def sound_translate_done():
+              buf = [0.0] * int(RATE * 0.80)
+              mix_at(buf, note(659.25, 0.40, 0.28, 0.005, 6.5, (1.0, 0.40, 0.15)), 0.00)
+              mix_at(buf, note(987.77, 0.45, 0.28, 0.005, 6.0, (1.0, 0.35, 0.12)), 0.10)
+              mix_at(buf, note(1318.51, 0.55, 0.32, 0.005, 4.8, (1.0, 0.30, 0.10)), 0.20)
+              return buf
+
+          # 6 & 7. Realistic Book Page Turn Foley (Next = crisp forward swipe, Prev = deeper back flip)
+          def realistic_page_turn(forward=True):
+              dur = 0.28
+              n = int(RATE * dur)
+              random.seed(42 if forward else 99)
+              out = []
+              lp1 = 0.0
+              lp2 = 0.0
+              alpha1 = 0.28 if forward else 0.20
+              alpha2 = 0.62 if forward else 0.48
+              for i in range(n):
+                  t = i / RATE
+                  x = t / dur
+                  # Initial finger catch + smooth paper slide + soft landing settle
+                  env = (x ** 0.30) * math.exp(-5.0 * x)
+                  env += 0.42 * math.exp(-((x - (0.58 if forward else 0.52)) ** 2) / 0.0035)
+                  w = random.uniform(-1.0, 1.0)
+                  lp1 += alpha1 * (w - lp1)
+                  hp = w - lp1
+                  lp2 += alpha2 * (hp - lp2)
+                  out.append(lp2 * env * 2.8)
+              return out
+
+          write_wav('snd_app_open.wav', sound_app_open())
+          write_wav('snd_working.wav', sound_working_loop())
+          write_wav('snd_complete.wav', sound_complete())
+          write_wav('snd_translate_loop.wav', sound_translate_loop())
+          write_wav('snd_translate_done.wav', sound_translate_done())
+          write_wav('snd_page_next.wav', realistic_page_turn(forward=True))
+          write_wav('snd_page_prev.wav', realistic_page_turn(forward=False))
+          write_wav('snd_pageflip.wav', realistic_page_turn(forward=True))
+          write_wav('snd_tap.wav', note(1046.5, 0.045, 0.20, 0.002, 45.0, (1.0, 0.2)))
+          VOICELEAF_SOUNDS
+          # A page sound he dropped in the repo root wins over the generated one.
+          for f in pageFlip.mp3 pageSound.mp3 pageFlip.wav pageSound.wav; do
+            if [ -f "$f" ]; then
+              for t in snd_page_next snd_page_prev snd_pageflip; do
+                cp "$f" "assets/${t}.${f##*.}"
+              done
+              echo "page sound taken from $f"
+              break
+            fi
+          done
       - name: Fetch packages
         run: flutter pub get
 
-      # A lint is advice, not a fault: it never stops the APK from being built.
+      # Errors stop the build here rather than twenty minutes later inside
+      # Gradle, where the reason is buried. Only infos and warnings are let past.
       - name: Check the code
-        continue-on-error: true
         run: flutter analyze --no-fatal-infos --no-fatal-warnings
 
       - name: Run the tests
         run: flutter test
 
-      # One APK that fits every phone. If the build fails, the reason is
-      # printed and also put on the run page as an error, so it can be read
-      # without digging through the whole log.
+      # The PDF library pdfrx uses downloads its native part from GitHub at
+      # build time, inside the Flutter build, and a failure there looks like a
+      # compiler error with no message. It is fetched here instead, with a
+      # token and retries, so the build finds it already in place. If this step
+      # cannot do it, nothing breaks: the build falls back to fetching it.
+      - name: Fetch the PDF library before the build
+        continue-on-error: true
+        run: |
+          set +e
+          REL=$(grep -rho "const pdfiumRelease = '[^']*'" "$HOME"/.pub-cache/hosted/pub.dev/pdfium_dart-*/lib/src/pdfium_archive_integrity.dart | head -1 | sed "s/.*= '//; s/'$//")
+          if [ -z "$REL" ]; then
+            echo "no pinned pdfium release found; the build will fetch it itself"
+            exit 0
+          fi
+          DIR=$(echo "$REL" | sed 's|%2F|_|')
+          for arch in arm64 arm x64; do
+            dest=".dart_tool/hooks_runner/shared/pdfium_dart/build/$DIR/android-$arch"
+            if [ -f "$dest/libpdfium.so" ]; then
+              echo "already in place for android-$arch"
+              continue
+            fi
+            mkdir -p "$dest"
+            echo "fetching pdfium for android-$arch"
+            if curl -fsSL --retry 5 --retry-delay 3 -H "Authorization: Bearer ${{ github.token }}" -o "/tmp/pdfium-$arch.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/$REL/pdfium-android-$arch.tgz"; then
+              rm -rf "/tmp/pdfx-$arch"
+              mkdir -p "/tmp/pdfx-$arch"
+              if tar xzf "/tmp/pdfium-$arch.tgz" -C "/tmp/pdfx-$arch"; then
+                found=$(find "/tmp/pdfx-$arch" -name libpdfium.so | head -1)
+                if [ -n "$found" ]; then
+                  cp "$found" "$dest/libpdfium.so"
+                  echo "put $dest/libpdfium.so in place"
+                fi
+              fi
+            else
+              echo "could not fetch pdfium for android-$arch; the build will try itself"
+            fi
+          done
+          exit 0
+
+      # One APK that fits every phone. If the build fails, the last lines of
+      # the build are put on the run page as an error, so the reason can be
+      # read without digging through the whole log.
       - name: Build the APK
         run: |
           set -o pipefail
-          if ! flutter build apk --release --build-number=${{ github.run_number }} 2>&1 | tee /tmp/build.log; then
+          # A fresh runner downloads Gradle and its plugins before it can build
+          # anything, and a hiccup there looks exactly like a broken build. Three
+          # tries, then the real reason is reported.
+          ok=0
+          for attempt in 1 2 3; do
+            echo "===== build attempt $attempt ====="
+            if flutter build apk --release --build-number=${{ github.run_number }} 2>&1 | tee /tmp/build.log; then
+              ok=1
+              break
+            fi
+            echo "attempt $attempt failed"
+            if [ "$attempt" != "3" ]; then
+              echo "waiting 20 seconds before trying again"
+              sleep 20
+            fi
+          done
+          if [ "$ok" != "1" ]; then
             echo "----- last 60 lines of the build -----"
             tail -60 /tmp/build.log
-            REASON=$(grep -iE "error|exception|what went wrong|could not|failed|not found|denied" /tmp/build.log | grep -viE "warning|deprecat" | tail -4 | paste -sd' ' - | cut -c1-900)
+            REASON=$(grep -vE "^[[:space:]]*$" /tmp/build.log | tail -25 | paste -sd' ' - | cut -c1-1000)
             if [ -z "$REASON" ]; then
               REASON="see the last lines of the build in the log"
             fi
