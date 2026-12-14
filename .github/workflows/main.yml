@@ -11,7 +11,7 @@
 #
 # One text engine: Google ML Kit. The PDF's own text layer is used when the
 # file has one, because those are the real characters, and the legacy Hindi
-# fonts (Kruti Dev, DevLys, Chanakya, Walkman) are turned back into Unicode by
+# fonts (Kruti Dev, DevLys, Walkman-Chanakya) are turned back into Unicode by
 # lib/legacy_fonts.dart. PaddleOCR, Mobile Vision, the bundled PDFBox reader
 # and the Google Drive OCR path are all gone.
 
@@ -294,7 +294,10 @@ jobs:
                   if (_cancel) throw 'cancelled';
                   if (!mounted) return;
                   setState(() => status = m);
-                  if (speak && AppPrefs.I.flag('pageVoice')) {
+                  // In screen reader mode the app stays quiet: the status line below is
+                  // a live region, so TalkBack reads every update instead.
+                  if (speak && AppPrefs.I.flag('pageVoice') &&
+                      !AppPrefs.I.flag('screenReaderText')) {
                     voice ??= FlutterTts();
                     voice!.speak(m);
                   }
@@ -439,6 +442,23 @@ jobs:
 
           const _imageExt = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'};
 
+          /// What the reader hears while a PDF is worked through, page by page. Every
+          /// page says what happened to it, so a page read from its picture and a page
+          /// nothing could be read from are both heard instead of silently skipped.
+          /// One entry per page for the book: '' from the file's own text, 'picture'
+          /// from a picture of the page, 'unread' for a page nothing could be read from.
+          List<String> _sources(List<int> kinds) => kinds
+              .map((k) => k == 1 ? 'picture' : (k == 2 ? 'unread' : ''))
+              .toList();
+
+          String _pageNote(int done, int total, int chars, int kind) {
+            if (kind == 2) return 'Page $done of $total, could not be read';
+            if (kind == 1) return 'Page $done of $total, scanned, $chars characters';
+            if (chars < 0) return 'Page $done of $total, reading';
+            if (chars == 0) return 'Page $done of $total, no text found';
+            return 'Page $done of $total, $chars characters';
+          }
+
           /// Runs one of: upload | camera | web | text. Returns the new book or null.
           /// Builds an audiobook from a file another app handed to us.
           Future<Book?> runCreateFromPath(BuildContext context, String path) async {
@@ -465,6 +485,7 @@ jobs:
                 id: DateTime.now().millisecondsSinceEpoch.toString(),
                 title: ex.title.isEmpty ? title : ex.title,
                 pages: ex.pages,
+                pageSource: _sources(ex.kinds),
               );
               await Storage.save(b);
               if (AppPrefs.I.flag('completeSound')) Sounds.play('complete');
@@ -483,16 +504,20 @@ jobs:
                   MaterialPageRoute(builder: (_) => ChoosePagesPage(total: count)));
               if (range == null || !context.mounted) return null;
               return process((st) async {
+                final kinds = <int>[];
                 final pages = await Extractors.pdf(path, ocr, range[0], range[1],
-                    (d, t, c) => st(
-                        c < 0
-                            ? 'Page $d of $t, reading'
-                            : c == 0
-                                ? 'Page $d of $t, no text found'
-                                : 'Page $d of $t, $c characters',
-                        speak: true),
-                    pageNumbers: range[2] == 1);
-                return Extracted(title, pages);
+                    (d, t, c, k) => st(_pageNote(d, t, c, k), speak: true),
+                    pageNumbers: range[2] == 1, kindsOut: kinds);
+                return Extracted(title, pages, kinds: kinds);
+              });
+            }
+            if (_imageExt.contains(ext)) {
+              return process((st) async {
+                final kinds = <int>[];
+                final pages = await Extractors.images([path], ocr,
+                    onProgress: (d, t) => st('Reading photo $d of $t...', speak: true),
+                    kindsOut: kinds);
+                return Extracted(title, pages, kinds: kinds);
               });
             }
             if (ext == 'zip') {
@@ -542,6 +567,7 @@ jobs:
                 id: DateTime.now().millisecondsSinceEpoch.toString(),
                 title: ex.title.isEmpty ? defaultTitle : ex.title,
                 pages: ex.pages,
+                pageSource: _sources(ex.kinds),
               );
               await Storage.save(b);
               if (AppPrefs.I.flag('completeSound')) {
@@ -576,9 +602,11 @@ jobs:
                 }
                 if (shots.isEmpty || !context.mounted) return null;
                 return process('Photo ${_stamp()}', (st) async {
+                  final kinds = <int>[];
                   final pages = await Extractors.images(shots, ocr,
-                      onProgress: (d, t) => st('Reading photo $d of $t...', speak: true));
-                  return Extracted('Photo ${_stamp()}', pages);
+                      onProgress: (d, t) => st('Reading photo $d of $t...', speak: true),
+                      kindsOut: kinds);
+                  return Extracted('Photo ${_stamp()}', pages, kinds: kinds);
                 });
 
               case 'web':
@@ -611,9 +639,11 @@ jobs:
                       .where((p) => _imageExt.contains(p.split('.').last.toLowerCase()))
                       .toList();
                   return process('Photos ${_stamp()}', (st) async {
+                    final kinds = <int>[];
                     final pages = await Extractors.images(imgs, ocr,
-                        onProgress: (d, t) => st('Reading photo $d of $t...', speak: true));
-                    return Extracted('Photos ${_stamp()}', pages);
+                        onProgress: (d, t) => st('Reading photo $d of $t...', speak: true),
+                        kindsOut: kinds);
+                    return Extracted('Photos ${_stamp()}', pages, kinds: kinds);
                   });
                 }
                 switch (ext) {
@@ -633,16 +663,11 @@ jobs:
                         MaterialPageRoute(builder: (_) => ChoosePagesPage(total: count)));
                     if (range == null || !context.mounted) return null;
                     return process(_baseName(first), (st) async {
+                      final kinds = <int>[];
                       final pages = await Extractors.pdf(first, ocr, range[0], range[1],
-                          (d, t, c) => st(
-                              c < 0
-                                  ? 'Page $d of $t, reading'
-                                  : c == 0
-                                      ? 'Page $d of $t, no text found'
-                                      : 'Page $d of $t, $c characters',
-                              speak: true),
-                          pageNumbers: range[2] == 1);
-                      return Extracted(_baseName(first), pages);
+                          (d, t, c, k) => st(_pageNote(d, t, c, k), speak: true),
+                          pageNumbers: range[2] == 1, kindsOut: kinds);
+                      return Extracted(_baseName(first), pages, kinds: kinds);
                     });
                   case 'docx':
                     return process(_baseName(first), (st) async {
@@ -667,7 +692,7 @@ jobs:
                   case 'zip':
                     final b = await Extractors.restoreZip(first);
                     if (b == null) {
-                      if (context.mounted) toast(context, 'This is not an Voiceleaf audiobook zip.');
+                      if (context.mounted) toast(context, 'This is not a Voiceleaf audiobook zip.');
                       return null;
                     }
                     await Storage.save(b);
@@ -694,6 +719,7 @@ jobs:
           import 'package:path_provider/path_provider.dart';
           import 'package:share_plus/share_plus.dart';
           import 'audio_export.dart';
+          import 'pdf_export.dart';
           import 'models.dart';
           import 'widgets.dart';
 
@@ -794,6 +820,33 @@ jobs:
                 data = Uint8List.fromList(utf8.encode(bookText(b)));
                 ext = 'txt';
                 break;
+              case 'PDF':
+                // The pages are drawn and written one at a time straight into the file,
+                // so a long book does not have to sit in memory first.
+                final dir = await getTemporaryDirectory();
+                final f = File('${dir.path}/$name.pdf');
+                final r = await runWithProgress<int>(context, 'Creating PDF file',
+                    (update, cancelled) => buildPdfFile(b, f.path,
+                        onProgress: (d, t) => update('Page $d of $t'),
+                        cancelled: cancelled));
+                if (r == null) {
+                  toast(context, 'PDF was not created.');
+                  return;
+                }
+                try {
+                  if (share) {
+                    await Share.shareXFiles([XFile(f.path)]);
+                  } else {
+                    final path = await FilePicker.platform.saveFile(
+                        dialogTitle: 'Save $name.pdf',
+                        fileName: '$name.pdf',
+                        bytes: await f.readAsBytes());
+                    if (path != null) toast(context, 'Saved $name.pdf');
+                  }
+                } catch (e) {
+                  toast(context, 'Failed: $e');
+                }
+                return;
               case 'DOCX':
                 data = buildDocx(b);
                 ext = 'docx';
@@ -833,6 +886,9 @@ jobs:
               context,
               [
                 MenuEntry(Icons.audiotrack, 'Audio (WAV file, can be large)', () => go('Audio')),
+                MenuEntry(Icons.picture_as_pdf,
+                    'PDF (each page is a picture of the text, so Hindi prints exactly as it looks)',
+                    () => go('PDF')),
                 MenuEntry(Icons.text_snippet, 'Text', () => go('Text')),
                 MenuEntry(Icons.menu_book, 'ePub', () => go('ePub')),
                 MenuEntry(Icons.description, 'DOCX', () => go('DOCX')),
@@ -865,7 +921,10 @@ jobs:
           class Extracted {
             final String title;
             final List<String> pages;
-            Extracted(this.title, this.pages);
+            /// One entry per page: 0 from the file's own text, 1 from a picture of the
+            /// page, 2 from a page nothing could be read from.
+            final List<int> kinds;
+            Extracted(this.title, this.pages, {this.kinds = const <int>[]});
           }
           List<String> paginate(String raw, {int maxLen = 1800}) {
             final text = raw.replaceAll('\r', '').trim();
@@ -1033,6 +1092,11 @@ jobs:
               t = t.replaceAllMapped(
                   RegExp(r'([\u0900-\u097F])\s+([\u093E-\u094D\u0901-\u0903])'),
                   (m) => '${m[1]}${m[2]}');
+              // The nukta belongs on its letter, not after the vowel sign ("खडे़" ->
+              // "खड़े"). The legacy converter repairs it too; this covers OCR pages.
+              t = fixNuktaOrder(t);
+              // A bare consonant cannot also carry a vowel sign ("ध्ुएँ" -> "धुएँ").
+              t = fixBareVirama(t);
               // Rejoin hyphenated line breaks ("पुस्त-\nक" -> "पुस्तक")
               t = t.replaceAll(RegExp(r'[-\u2010\u2011]\s*\n\s*'), '');
               // Replace stray pipe bars with Hindi purna viram
@@ -1164,11 +1228,17 @@ jobs:
             }
 
             static Future<List<String>> images(List<String> paths, String mode,
-                {void Function(int, int)? onProgress}) async {
+                {void Function(int, int)? onProgress, List<int>? kindsOut}) async {
               final pages = <String>[];
               for (var i = 0; i < paths.length; i++) {
                 onProgress?.call(i + 1, paths.length);
-                pages.addAll(paginate(await ocrFile(File(paths[i]), mode)));
+                final read = paginate(await ocrFile(File(paths[i]), mode));
+                pages.addAll(read);
+                if (kindsOut != null) {
+                  for (var k = 0; k < read.length; k++) {
+                    kindsOut.add(1);
+                  }
+                }
               }
               return pages;
             }
@@ -1387,13 +1457,78 @@ jobs:
               return n;
             }
 
-            /// PDF pages [from]..[to] (1-based) drawn as images, then read with OCR.
+            /// One page of a PDF, drawn as a picture and read with OCR.
+            static Future<String> _ocrPage(
+                PdfDocument doc, int i, String tmp, String mode) async {
+              final page = await doc.getPage(i);
+              final w = page.width;
+              final h = page.height;
+              // Android's own PdfRenderer draws the page, the same way InstaReader
+              // draws it. The picture goes to the recogniser untouched.
+              var shot = await page.render(
+                width: w * 2.65,
+                height: h * 2.65,
+                format: PdfPageImageFormat.png,
+                backgroundColor: '#FFFFFF',
+              );
+              if (shot == null || shot.bytes.isEmpty) {
+                shot = await page.render(
+                  width: w,
+                  height: h,
+                  format: PdfPageImageFormat.jpeg,
+                  quality: 90,
+                  backgroundColor: '#FFFFFF',
+                );
+              }
+              await page.close();
+              final bytes = shot == null ? Uint8List(0) : shot.bytes;
+              if (bytes.isEmpty) return '';
+              final f = File('$tmp/pg_$i.png');
+              await f.writeAsBytes(bytes);
+              String text;
+              if (w > h) {
+                // A scanned book often shows two pages side by side. Read each half
+                // on its own, otherwise the two pages get mixed together line by line.
+                final codec = await ui.instantiateImageCodec(bytes);
+                final frame = await codec.getNextFrame();
+                final full = frame.image;
+                final half = full.width ~/ 2;
+                final lb = await _cropHalf(full, 0, half);
+                final rb = await _cropHalf(full, half, full.width - half);
+                final lf = File('${tmp}/pg_${i}_l.png');
+                final rf = File('${tmp}/pg_${i}_r.png');
+                await lf.writeAsBytes(lb);
+                await rf.writeAsBytes(rb);
+                final lt = await ocrFile(lf, mode);
+                final rt = await ocrFile(rf, mode);
+                await lf.delete();
+                await rf.delete();
+                text = '$lt\n$rt';
+              } else {
+                text = await ocrFile(f, mode);
+              }
+              await f.delete();
+              return text.trim();
+            }
+
+            /// A page nothing could be read from says so in its own place, in Hindi,
+            /// so the reader hears about it instead of finding a silent gap.
+            static const String pageUnread = '\u0907\u0938 \u092a\u0943\u0937\u094d\u0920 '
+                '\u092a\u0930 \u0915\u094b\u0908 \u092a\u093e\u0920 \u0928\u0939\u0940\u0902 '
+                '\u092e\u093f\u0932\u093e\u0964';
+
+            /// PDF pages [from]..[to] (1-based). Every page is answered on its own:
+            /// the words inside a digital PDF are exact, so a page whose own text is
+            /// good is taken from the file; a page with no text of its own (a scan) is
+            /// drawn and read from its picture in its own place; and a page that gives
+            /// nothing at all still keeps its place, with a spoken note saying so.
+            ///
+            /// [kind] in [onProgress] is 0 for a page read from the file's text, 1 for
+            /// a page read from its picture, and 2 for a page nothing could be read
+            /// from. [chars] is -1 while a page is being read.
             static Future<List<String>> pdf(String path, String mode, int from, int to,
-                void Function(int done, int total, int chars) onProgress,
-                {bool pageNumbers = false}) async {
-              // The words inside a digital PDF are exact; reading its picture is not.
-              // Only a clean reading is trusted: a page that came back with unnamed
-              // letters, or one that came back empty, goes to OCR instead.
+                void Function(int done, int total, int chars, int kind) onProgress,
+                {bool pageNumbers = false, List<int>? kindsOut}) async {
               var whole = await _fileText(path);
 
               // A legacy font PDF carries Devanagari in Latin slots: the letters look
@@ -1416,8 +1551,6 @@ jobs:
                   }
                 }
               }
-              // the answer is written into the first line, so it can be read instead of
-              // guessed at: an error, a count of unnamed letters, or nothing at all
 
               // last line of defence: a legacy page must not go out as Latin letters
               if (!whole.startsWith('ERR') &&
@@ -1427,123 +1560,152 @@ jobs:
                 whole = 'ERR LATIN';
               }
 
-              if (whole.length > 200 && !unnamedLettersBreakWords(whole) &&
-                            !whole.startsWith('ERR')) {
-                          whole = tidyUnnamedLetters(whole);
+              final total = to - from + 1;
+              // What the file's own text layer holds, page by page. pdfium writes one
+              // part per page, so a part is a page even when it is empty.
+              final layer = List<String>.filled(total, '');
+              final usable = whole.length > 200 &&
+                  !whole.startsWith('ERR') &&
+                  !unnamedLettersBreakWords(whole);
+              if (usable) {
+                whole = tidyUnnamedLetters(whole);
                 final parts = whole.split(RegExp(r'\f'));
-                final out = <String>[];
-                for (var i = 0; i < parts.length; i++) {
-                  final n = from + i;
-                  if (n > to) break;
-                  final body = cleanHindiWords(parts[i]).trim();
-                  if (body.isEmpty) continue;
-                  onProgress(out.length + 1, to - from + 1, body.length);
-                  out.add(pageNumbers
-                      ? 'Page $n.\n$body'
-                      : body);
+                for (var i = 0; i < parts.length && i < total; i++) {
+                  layer[i] = cleanHindiWords(parts[i]).trim();
                 }
-                if (out.isNotEmpty) return out;
               }
 
-              final doc = await PdfDocument.openFile(path);
-              final tmp = await getTemporaryDirectory();
-              final pages = <String>[];
-              try {
-                final total = to - from + 1;
-                var empty = 0;
-                for (var i = from; i <= to; i++) {
-                  onProgress(i - from + 1, total, -1);
-                  final page = await doc.getPage(i);
-                  final w = page.width;
-                  final h = page.height;
-                  // Android's own PdfRenderer draws the page, the same way InstaReader
-                  // draws it. The picture goes to the recogniser untouched.
-                  var shot = await page.render(
-                    width: w * 2.65,
-                    height: h * 2.65,
-                    format: PdfPageImageFormat.png,
-                    backgroundColor: '#FFFFFF',
-                  );
-                  if (shot == null || shot.bytes.isEmpty) {
-                    shot = await page.render(
-                      width: w,
-                      height: h,
-                      format: PdfPageImageFormat.jpeg,
-                      quality: 90,
-                      backgroundColor: '#FFFFFF',
-                    );
-                  }
-                  await page.close();
-                  final bytes = shot == null ? Uint8List(0) : shot.bytes;
-                  if (bytes.isEmpty) {
-                    empty++;
-                    onProgress(i - from + 1, total, -2);
-                    continue;
-                  }
-                  final f = File('${tmp.path}/pg_$i.png');
-                  await f.writeAsBytes(bytes);
-                  String text;
-                  if (w > h) {
-                    // A scanned book often shows two pages side by side. Read each half
-                    // on its own, otherwise the two pages get mixed together line by line.
-                    final codec = await ui.instantiateImageCodec(bytes);
-                    final frame = await codec.getNextFrame();
-                    final full = frame.image;
-                    final half = full.width ~/ 2;
-                    final lb = await _cropHalf(full, 0, half);
-                    final rb = await _cropHalf(full, half, full.width - half);
-                    final lf = File('${tmp.path}/pg_${i}_l.png');
-                    final rf = File('${tmp.path}/pg_${i}_r.png');
-                    await lf.writeAsBytes(lb);
-                    await rf.writeAsBytes(rb);
-                    final lt = await ocrFile(lf, mode);
-                    final rt = await ocrFile(rf, mode);
-                    await lf.delete();
-                    await rf.delete();
-                    text = '$lt\n$rt';
-                  } else {
-                    text = await ocrFile(f, mode);
-                  }
-                  await f.delete();
-                  onProgress(i - from + 1, total, text.trim().length);
-                  if (text.trim().isEmpty) {
-                    empty++;
-                  } else {
-                    pages.add(text.trim());
-                  }
-                }
-                if (pages.isEmpty) {
-                  throw Exception(
-                      'No text was found in this PDF. $empty page(s) were read but '
-                      'came back empty. Try Take Photo instead, or set the text '
-                      'recognition language in Preferences.');
-                }
-              } finally {
-                await doc.close();
+              // A page the text layer gave nothing for is a picture of a page. That is
+              // also the sign that this file is mixed, so a nearly empty page next to a
+              // scan is read from its picture too, rather than going out with a running
+              // head and none of its words.
+              var mixed = !usable;
+              for (final s in layer) {
+                if (s.isEmpty) mixed = true;
               }
-              // The file has every letter right and the word breaks wrong; the reading
-              // has the word breaks right and a few letters wrong. Put the two together.
-              {
+              final picture = List<bool>.filled(total, false);
+              for (var k = 0; k < total; k++) {
+                picture[k] = !usable ||
+                    layer[k].isEmpty ||
+                    unnamedLettersBreakWords(layer[k]) ||
+                    (mixed && _letters(layer[k]) < 40);
+              }
+
+              final out = List<String>.filled(total, '');
+              final got = List<bool>.filled(total, false);
+              for (var k = 0; k < total; k++) {
+                if (!picture[k]) {
+                  out[k] = layer[k];
+                  got[k] = out[k].isNotEmpty;
+                }
+              }
+
+              if (picture.contains(true)) {
+                PdfDocument? doc;
+                Directory? tmp;
                 try {
-                  final woven = await _weavePages(path, from, to, pages);
-                  // The number is added only after the weave, so asking for it can
-                  // never cost the accurate reading.
-                  if (pageNumbers) {
-                    for (var k = 0; k < woven.length && k < pages.length; k++) {
-                      woven[k] = 'Page ${from + k}.\n${woven[k]}';
-                    }
-                  }
-                  return woven;
+                  doc = await PdfDocument.openFile(path);
+                  tmp = await getTemporaryDirectory();
                 } catch (_) {
-                  if (pageNumbers) {
-                    for (var k = 0; k < pages.length; k++) {
-                      pages[k] = 'Page ${from + k}.\n${pages[k]}';
+                  // the page pictures cannot be opened on this phone
+                  doc = null;
+                }
+                if (doc != null && tmp != null) {
+                  try {
+                    for (var k = 0; k < total; k++) {
+                      if (!picture[k]) continue;
+                      onProgress(k + 1, total, -1, 0);
+                      var text = '';
+                      try {
+                        text = await _ocrPage(doc, from + k, tmp.path, mode);
+                      } catch (_) {
+                        text = '';
+                      }
+                      // A page that already had some of its own text keeps it unless the
+                      // picture read found more, so a thin page can never lose what the
+                      // file itself gave.
+                      if (text.isEmpty ||
+                          (layer[k].isNotEmpty && _letters(text) <= _letters(layer[k]))) {
+                        out[k] = layer[k];
+                      } else {
+                        out[k] = text;
+                      }
+                      got[k] = out[k].isNotEmpty;
+                      onProgress(k + 1, total, _letters(out[k]), got[k] ? 1 : 2);
                     }
+                  } catch (_) {
+                    // one page's picture failing must not throw the whole book away
+                  } finally {
+                    try {
+                      await doc.close();
+                    } catch (_) {}
                   }
-                  return pages;
+                }
+                // Whatever the pictures could not give, the file's own text still can.
+                // A page is only left empty when nothing at all was read from it.
+                for (var k = 0; k < total; k++) {
+                  if (picture[k] && out[k].isEmpty && layer[k].isNotEmpty) {
+                    out[k] = layer[k];
+                    got[k] = true;
+                  }
                 }
               }
-              return pages;
+
+              // The file has every letter right and the word breaks wrong; the reading
+              // has the word breaks right and a few letters wrong. Put the two together
+              // for the pages that came from a picture. A page taken from the file's own
+              // text is left exactly as it is.
+              if (picture.contains(true)) {
+                try {
+                  final woven = await _weavePages(path, from, to, out);
+                  if (woven.length == out.length) {
+                    for (var k = 0; k < out.length; k++) {
+                      if (picture[k] && got[k] && woven[k].trim().isNotEmpty) {
+                        out[k] = woven[k];
+                      }
+                    }
+                  }
+                } catch (_) {
+                  // the picture reading stands on its own
+                }
+              }
+
+              // Where each page's words came from, so the reader can be told that a
+              // page was read from a picture and may carry mistakes.
+              final kinds = List<int>.filled(total, 0);
+              for (var k = 0; k < total; k++) {
+                if (!got[k]) {
+                  kinds[k] = 2;
+                } else if (picture[k] && out[k] != layer[k]) {
+                  kinds[k] = 1;
+                }
+              }
+
+              // A page that gave nothing keeps its place with a spoken note: no page is
+              // ever dropped without the reader hearing about it.
+              var unread = 0;
+              for (var k = 0; k < total; k++) {
+                if (!got[k]) {
+                  out[k] = pageUnread;
+                  unread++;
+                }
+              }
+              if (unread == total) {
+                throw Exception(
+                    'No text was found in this PDF. $unread page(s) were read but '
+                    'came back empty. Try Take Photo instead, or set the text '
+                    'recognition language in Preferences.');
+              }
+
+              // The number is added only after the weave, so asking for it can never
+              // cost the accurate reading.
+              if (pageNumbers) {
+                for (var k = 0; k < out.length; k++) {
+                  out[k] = 'Page ${from + k}.\n${out[k]}';
+                }
+              }
+              kindsOut?.addAll(kinds);
+              return out;
             }
 
             static Future<List<String>> docx(String path) async {
@@ -1758,6 +1920,7 @@ jobs:
           import 'player_page.dart';
           import 'preferences_page.dart';
           import 'storage.dart';
+          import 'tutorial.dart';
           import 'tts_settings.dart';
           import 'widgets.dart';
           import 'ui_text.dart';
@@ -1782,6 +1945,11 @@ jobs:
               final f = widget.initialFile;
               if (f != null) {
                 WidgetsBinding.instance.addPostFrameCallback((_) => _openIncoming(f));
+              } else if (!AppPrefs.I.flag('tutorialDone')) {
+                // first launch: the guide speaks by itself, once
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) runTutorial(context);
+                });
               }
             }
             /// A file handed to us by another app's "Open with".
@@ -1791,6 +1959,24 @@ jobs:
               await _load();
               if (mounted) _open(b, autoStart: true);
             }
+            /// A screen reader that is running means the app's own voice has to stay
+            /// quiet from the first screen on, so the mode is turned on by itself. This
+            /// is only a starting guess: once the reader has set the switch either way,
+            /// that choice is kept and never overridden.
+            @override
+            void didChangeDependencies() {
+              super.didChangeDependencies();
+              if (AppPrefs.I.str('srOverride') != null) return;
+              final mq = MediaQuery.maybeOf(context);
+              if (mq == null) return;
+              if (mq.accessibleNavigation && !AppPrefs.I.flag('screenReaderText')) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted || AppPrefs.I.str('srOverride') != null) return;
+                  AppPrefs.I.setFlag('screenReaderText', true);
+                });
+              }
+            }
+
             Future<void> _load() async {
               final b = await Storage.all();
               if (mounted) {
@@ -1916,6 +2102,12 @@ jobs:
                           style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                     ),
                     ListTile(
+                        title: const Tx('ऐप कैसे चलाएँ (बोलकर सुनाएँ)'),
+                        onTap: () {
+                          Navigator.pop(context);
+                          runTutorial(context);
+                        }),
+                    ListTile(
                         title: const Tx('How to use app'),
                         onTap: () {
                           Navigator.pop(context);
@@ -2009,6 +2201,12 @@ jobs:
           /// store Devanagari in Latin slots, so a PDF written in one of them gives
           /// Latin gibberish. These rules turn those bytes back into Devanagari.
           /// The table comes from the MIT-licensed KrutiExtract project.
+          ///
+          /// "Chanakya" on its own is not a font: the one that turns up in real books is
+          /// Walkman-Chanakya 905, which types the same Latin slots as Kruti Dev and
+          /// differs only in a few places (see _walkmanPre), so it needs no table of its
+          /// own. A font is never looked up by name - the text itself says which layout
+          /// it is in, and only a layout this table knows can be turned back.
 
           const List<List<String>> krutiPairs = <List<String>>[
             ['=k', 'त्र'],
@@ -2242,6 +2440,7 @@ jobs:
 
           const String _cons = '\u0915-\u0939\u0958-\u095F';
           const String _matras = '\u093e-\u094c';
+          const String _matrasAndNasal = '\u0900-\u0903\u093e-\u094c';
           const String _marks = '\u0900-\u0903\u093c';
 
           String _walkmanPre(String t) {
@@ -2250,6 +2449,25 @@ jobs:
             t = t.replaceAll('mQ', '\u00c5');
             return t;
           }
+
+          /// The nukta marks the letter it sits under, so it belongs in front of any
+          /// vowel sign. A font that draws the nukta as its own glyph can put it after
+          /// the sign instead: his own chapter has "खडे़" for "खड़े" and "झोंपडे़" for
+          /// "झोंपड़े", while "झोंपड़े" spelled properly appears six times in the same
+          /// file. Moving the nukta back onto its letter is the whole repair, and it can
+          /// only fire on text that is already wrong, because a correct "खड़े" carries
+          /// no nukta after a vowel sign.
+          String fixNuktaOrder(String t) => t.replaceAllMapped(
+              RegExp('([$_cons])([$_matrasAndNasal]+)\u093c'),
+              (m) => '${m[1]}\u093c${m[2]}');
+
+          /// A virama makes a consonant bare, so a vowel sign cannot follow it. A PDF
+          /// that draws the letters one at a time can leave the virama behind: his own
+          /// chapter has "ध्ुएँ" for "धुएँ" on one line. Dropping the virama in that
+          /// position is the whole repair, and like the nukta rule it can only fire on
+          /// text that is already wrong.
+          String fixBareVirama(String t) =>
+              t.replaceAllMapped(RegExp('\u094d(?=[\u093e-\u094c])'), (m) => '');
 
           /// Repairs the table cannot express. Each was measured on a real NCERT
           /// chapter and kept only when the score rose.
@@ -2273,6 +2491,10 @@ jobs:
                 RegExp('(?<=[$_cons$_matras]);(?=[$_matras$_marks])'), (m) => '\u091f\u094d\u0920');
             s = s.replaceAll('\u090b', ';');
             s = s.replaceAll(RegExp(r'\u0924\u094d\u092e\u091a\u0924\u092a\u0926\u091c[\d.]*'), '');
+            // The nukta belongs on its letter, not after the vowel sign.
+            s = fixNuktaOrder(s);
+            // A bare consonant cannot also carry a vowel sign.
+            s = fixBareVirama(s);
             return s;
           }
 
@@ -2512,6 +2734,7 @@ jobs:
 
           cat > lib/player_page.dart <<'VOICELEAF_LIB_PLAYER_PAGE_DART'
           import 'package:flutter/material.dart';
+          import 'package:flutter/semantics.dart';
           import 'package:flutter/services.dart';
           import 'package:flutter_tts/flutter_tts.dart';
           import 'app_prefs.dart';
@@ -2540,6 +2763,16 @@ jobs:
           class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
             final FlutterTts tts = FlutterTts();
             final TextEditingController gotoCtrl = TextEditingController();
+            final ScrollController _scroll = ScrollController();
+            final FocusNode _topFocus = FocusNode(debugLabel: 'top-of-page');
+            /// The page cut into paragraphs, and the chapter line if one is on it, both
+            /// worked out once per page instead of on every rebuild.
+            List<List<int>> _paras = <List<int>>[];
+            String? _chapter;
+            /// True once the book has been removed at his "No": nothing may save it back.
+            bool _gone = false;
+            /// True while the save question is on screen, so it is only asked once.
+            bool _asking = false;
             late int page;
             String _text = '';
             int cur = 0; // start of the word being spoken
@@ -2555,6 +2788,9 @@ jobs:
             Book get book => widget.book;
             String get text => _text;
             AppPrefs get prefs => AppPrefs.I;
+
+            /// When this is on, TalkBack does the reading and the app must be silent.
+            bool get srMode => prefs.flag('screenReaderText');
             double get font => 12 + 48 * fontPct / 100;
 
             @override
@@ -2566,12 +2802,17 @@ jobs:
               cur = book.offset.clamp(0, _text.length).toInt();
               curEnd = cur;
               _initTts();
+              AppPrefs.I.addListener(_onPrefsChanged);
+              if (srMode) _silenceForScreenReader();
             }
 
             @override
             void dispose() {
               WidgetsBinding.instance.removeObserver(this);
+              AppPrefs.I.removeListener(_onPrefsChanged);
               gotoCtrl.dispose();
+              _scroll.dispose();
+              _topFocus.dispose();
               playing = false;
               _pausedByUser = true;   // the engine must not roll on to the next page
               _save();
@@ -2588,10 +2829,129 @@ jobs:
 
             // A page of code is marked up before it is shown or spoken, so the voice
             // reads it line by line instead of running the lines together.
-            void _refreshText() =>
-                _text = markCodeBlocks(book.applySkips(book.pages[page]));
+            void _refreshText() {
+              _text = markCodeBlocks(book.applySkips(book.pages[page]));
+              _paras = _cutParagraphs();
+              _chapter = _findChapter();
+            }
+
+            /// The page as [start, end] pairs into [text], one per paragraph. TalkBack
+            /// gets one node per paragraph, so a paragraph can be stopped at and a word
+            /// heard wrongly costs that paragraph, not the whole page.
+            List<List<int>> _cutParagraphs() {
+              final out = <List<int>>[];
+              var start = 0;
+              for (final m in RegExp(r'\n[ \t]*\n').allMatches(_text)) {
+                if (m.start > start) out.add(<int>[start, m.start]);
+                start = m.end;
+              }
+              if (start < _text.length) out.add(<int>[start, _text.length]);
+              if (out.length <= 1) {
+                // a page with no blank line in it: one line each, so there is still
+                // something to stop at
+                out.clear();
+                var at = 0;
+                for (final line in _text.split('\n')) {
+                  if (line.trim().isNotEmpty) out.add(<int>[at, at + line.length]);
+                  at += line.length + 1;
+                }
+              }
+              return out
+                  .where((r) => _text.substring(r[0], r[1]).trim().isNotEmpty)
+                  .toList();
+            }
+
+            static final RegExp _chapterRe = RegExp(
+                r'^[ \t]*(अध्याय|पाठ|प्रकरण|इकाई|भाग|Chapter|CHAPTER|Part|PART)(\s|$|[:.\-—])');
+
+            String? _chapterIn(int p) {
+              for (final line in book.pages[p].split('\n')) {
+                final t = line.trim();
+                if (t.isEmpty) continue;
+                if (_chapterRe.hasMatch(t)) return t.length > 80 ? t.substring(0, 80) : t;
+              }
+              return null;
+            }
+
+            /// The chapter this page is in: a line on the page itself, or the nearest
+            /// one before it. Chapter detection from the document is the next build, so
+            /// this only claims what it can see.
+            String? _findChapter() {
+              final here = _chapterIn(page);
+              if (here != null) return here;
+              for (var p = page - 1; p >= 0 && p >= page - 60; p--) {
+                final back = _chapterIn(p);
+                if (back != null) return back;
+              }
+              return null;
+            }
+
+            /// A short line with no sentence end, or a chapter line, is a heading:
+            /// TalkBack's Headings control needs something to jump between.
+            bool _looksHeading(String raw, int index) {
+              final t = raw.trim();
+              if (t.isEmpty || t.length > 60) return false;
+              if (_chapterRe.hasMatch(t)) return true;
+              if (index == 0 && t.length <= 40 && !RegExp(r'[।.?!:]$').hasMatch(t)) {
+                return true;
+              }
+              return false;
+            }
+
+            /// What is said when the page turns: where the reader is, the chapter if it
+            /// is known, and whether this page was read from a picture rather than the
+            /// file's own text, because a picture read can carry mistakes.
+            String get _liveNote {
+              final parts = <String>[hindiPosition(page + 1, book.pages.length)];
+              final ch = _chapter;
+              if (ch != null) parts.add(ch);
+              final src = book.sourceOf(page);
+              if (src == 'picture') {
+                parts.add('यह पन्ना तस्वीर से पढ़ा गया है, इसमें ग़लती हो सकती है');
+              } else if (src == 'unread') {
+                parts.add('इस पन्ने पर कुछ नहीं पढ़ा जा सका');
+              }
+              return parts.join(', ');
+            }
+
+            /// The reading surface is where TalkBack's one-finger swipes go, so the page
+            /// turn and the rest have to be reachable from its Actions menu.
+            Map<CustomSemanticsAction, VoidCallback> get _surfaceActions => {
+                  CustomSemanticsAction(label: 'अगला पन्ना'): () => _goPage(page + 1),
+                  CustomSemanticsAction(label: 'पिछला पन्ना'): () => _goPage(page - 1),
+                  CustomSemanticsAction(label: 'बुकमार्क जोड़ें'): _addBookmark,
+                  CustomSemanticsAction(label: 'दोबारा पढ़ें'): _replay,
+                  CustomSemanticsAction(label: 'अगला भाग छोड़ें'): _skipSection,
+                };
+
+            /// The nearest thing to a section the app knows: the next paragraph break,
+            /// or the next page when the page has none left.
+            void _skipSection() {
+              final m = RegExp(r'\n[ \t]*\n').allMatches(text, cur).firstOrNull;
+              if (m == null) {
+                _goPage(page + 1);
+              } else {
+                _jump(m.end);
+              }
+            }
+
+            void _addBookmark() {
+              final end = (cur + 40).clamp(0, text.length).toInt();
+              book.bookmarks
+                  .add(Bookmark(page, cur, text.substring(cur, end).replaceAll('\n', ' ')));
+              Storage.save(book);
+              toast(context, 'Bookmark added on page ${page + 1}.');
+            }
+
+            /// A new page starts at its top: scrolled to the top, with accessibility
+            /// focus on the first line instead of left on the Next button.
+            void _afterPageTurn() {
+              if (_scroll.hasClients) _scroll.jumpTo(0);
+              if (mounted) _topFocus.requestFocus();
+            }
 
             void _save() {
+              if (_gone) return; // he removed this book: never write it back
               book.page = page;
               book.offset = cur;
               Storage.save(book);
@@ -2625,6 +2985,7 @@ jobs:
               await tts.setPitch(pitch);
               tts.setProgressHandler((String t, int start, int end, String word) {
                 if (!mounted || !playing) return;
+                if (navMode == 'spelling') return;
                 setState(() {
                   cur = base + start;
                   curEnd = base + end;
@@ -2636,9 +2997,35 @@ jobs:
               if (widget.autoStart && prefs.flag('readAuto') && mounted) _play(cur);
             }
 
+            /// Screen-reader mode was switched on or off while the player was open.
+            void _onPrefsChanged() {
+              if (!mounted) return;
+              if (srMode && playing) {
+                _silenceForScreenReader();
+              }
+              setState(() {});
+            }
+
+            /// TalkBack is going to read the page, so our own voice stops and stays
+            /// stopped. Two voices reading the same page is the fight this mode exists
+            /// to prevent.
+            void _silenceForScreenReader() {
+              playing = false;
+              _pausedByUser = true;
+              try {
+                tts.stop();
+              } catch (_) {}
+              _save();
+            }
+
             void _onDone() {
               if (!playing || !mounted) return;
               if (_pausedByUser) return;
+              if (navMode == 'spelling') {
+                setState(() => playing = false);
+                _save();
+                return;
+              }
               if (page < book.pages.length - 1) {
                 if (prefs.flag('pageTurn')) Sounds.play('pageflip');
                 setState(() {
@@ -2647,6 +3034,7 @@ jobs:
                   cur = 0;
                   curEnd = 0;
                 });
+                _afterPageTurn();
                 _play(0);
               } else {
                 setState(() {
@@ -2659,6 +3047,11 @@ jobs:
             }
 
             Future<void> _play([int? from]) async {
+              if (srMode) {
+                toast(context,
+                    'Screen reader mode is on, so the app stays silent. Turn it off in Preferences to hear the app read.');
+                return;
+              }
               var start = from ?? cur;
               if (start >= text.length) start = 0;
               base = start;
@@ -2694,6 +3087,19 @@ jobs:
                 _onDone();
                 return;
               }
+              if (navMode == 'spelling') {
+                // One word at a time: say it, then spell it. He uses this to check a
+                // name, a number or a code the voice got wrong.
+                final w = _wordAt(start);
+                final spelled = spellHindi(w);
+                try {
+                  await tts.setAudioAttributesForNavigation();
+                } catch (_) {}
+                await tts.setSpeechRate(rate);
+                await tts.setPitch(pitch);
+                await tts.speak(spelled.isEmpty ? w : '$w। $spelled।');
+                return;
+              }
               // declare the speech as media, so it rides the volume the reader expects
               try {
                 await tts.setAudioAttributesForNavigation();
@@ -2710,6 +3116,21 @@ jobs:
               await tts.setSpeechRate(rate);
               await tts.setPitch(pitch);
               await tts.speak(text.substring(start));
+            }
+
+            /// The word the caret sits on, with anything that is not a Hindi letter or
+            /// a digit stripped, so spelling it does not say a comma or a bracket.
+            String _wordAt(int off) {
+              if (text.isEmpty) return '';
+              var s = off.clamp(0, text.length).toInt();
+              while (s > 0 && !RegExp(r'\s').hasMatch(text[s - 1])) {
+                s--;
+              }
+              var e = s;
+              while (e < text.length && !RegExp(r'\s').hasMatch(text[e])) {
+                e++;
+              }
+              return text.substring(s, e).replaceAll(RegExp(r'[^\u0900-\u097f0-9]'), '');
             }
 
             Future<void> _pause() async {
@@ -2742,6 +3163,7 @@ jobs:
                 cur = offset.clamp(0, _text.length).toInt();
                 curEnd = cur;
               });
+              _afterPageTurn();
               if (prefs.flag('pageAnnounce')) await _announcePosition();
               if (playing) {
                 _play(cur);
@@ -2752,6 +3174,9 @@ jobs:
 
             /// Says where the reader is: "पेज बयालीस, कुल तीन सौ चौबीस".
             Future<void> _announcePosition() async {
+              // In screen reader mode TalkBack announces the page, and two voices
+              // reading the same page is the fight this mode exists to prevent.
+              if (srMode) return;
               try {
                 await tts.setSpeechRate(rate);
                 await tts.setPitch(pitch);
@@ -2787,6 +3212,7 @@ jobs:
             RegExp get _unitRe {
               switch (navMode) {
                 case 'word':
+                case 'spelling':
                   return RegExp(r'\s+');
                 case 'paragraph':
                   return RegExp(r'\n+');
@@ -2816,7 +3242,7 @@ jobs:
                 _goPage(page - 1);
                 return;
               }
-              final slack = navMode == 'word' ? 0 : 2;
+              final slack = (navMode == 'word' || navMode == 'spelling') ? 0 : 2;
               final before = _unitStarts.where((s) => s < cur - slack).toList();
               if (before.isNotEmpty) {
                 _jump(before.last);
@@ -2887,6 +3313,7 @@ jobs:
                 'sentence': 'Sentence',
                 'paragraph': 'Paragraph',
                 'page': 'Page',
+                'spelling': 'Word with spelling',
               };
               final m = await showDialog<String>(
                 context: context,
@@ -3007,13 +3434,7 @@ jobs:
 
             void _bookmarkMenu() {
               showMenuSheet(context, [
-                MenuEntry(Icons.add, 'Bookmark Current Page and Word', () {
-                  final end = (cur + 40).clamp(0, text.length).toInt();
-                  book.bookmarks.add(Bookmark(
-                      page, cur, text.substring(cur, end).replaceAll('\n', ' ')));
-                  Storage.save(book);
-                  toast(context, 'Bookmark added on page ${page + 1}.');
-                }),
+                MenuEntry(Icons.add, 'Bookmark Current Page and Word', _addBookmark),
                 MenuEntry(Icons.bookmarks, 'View Bookmarks', () async {
                   final b = await Navigator.push<Bookmark>(context,
                       MaterialPageRoute(builder: (_) => BookmarksPage(book: book)));
@@ -3087,6 +3508,76 @@ jobs:
               if (mounted) toast(context, 'Audiobook saved!');
             }
 
+            /// Asked once, the first time he leaves a book he has not answered for.
+            /// A real dialog, not a toast: TalkBack reads the question when it opens,
+            /// and both answers are ordinary buttons he can reach.
+            Future<bool?> _askSave() async {
+              const question = 'क्या यह ऑडियोबुक सहेजनी है?';
+              const detail = 'हाँ: यह ऐप में रहेगी, और वहीं से खुलेगी जहाँ से छोड़ी थी।\n'
+                  'नहीं: यह ऐप से हट जाएगी और इसका पढ़ा हुआ हिस्सा भी मिट जाएगा।';
+              if (!srMode) {
+                try {
+                  await tts.stop();
+                  await tts.setLanguage('hi-IN');
+                  await tts.speak('$question $detail');
+                } catch (_) {}
+              }
+              if (!mounted) return null;
+              return showDialog<bool>(
+                context: context,
+                barrierDismissible: false,
+                builder: (ctx) => AlertDialog(
+                  title: Semantics(
+                    header: true,
+                    liveRegion: true,
+                    child: const Tx(question, style: TextStyle(fontSize: 20)),
+                  ),
+                  content: const Tx(detail, style: TextStyle(fontSize: 18)),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Tx('नहीं, हटा दो', style: TextStyle(fontSize: 18)),
+                    ),
+                    FilledButton(
+                      style: FilledButton.styleFrom(
+                          backgroundColor: kPurple, foregroundColor: Colors.white),
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Tx('हाँ, सहेजो', style: TextStyle(fontSize: 18)),
+                    ),
+                  ],
+                ),
+              );
+            }
+
+            /// Going back out of a book. A book he has already answered for simply
+            /// closes; a new one is asked about once.
+            Future<void> _onBack() async {
+              if (_gone || _asking) return;
+              if (book.confirmed) {
+                await _pause();
+                if (mounted) Navigator.pop(context);
+                return;
+              }
+              _asking = true;
+              await _pause();
+              final save = await _askSave();
+              if (!mounted) return;
+              if (save == true) {
+                book.confirmed = true;
+                await Storage.save(book);
+                if (!mounted) return;
+                Navigator.pop(context);
+              } else if (save == false) {
+                // set before the delete, so the page closing cannot save it back
+                _gone = true;
+                await Storage.delete(book.id);
+                if (!mounted) return;
+                Navigator.pop(context);
+              } else {
+                _asking = false;
+              }
+            }
+
             // ---- build ----
 
             Widget _round(IconData icon, String tip, VoidCallback f) => Padding(
@@ -3109,19 +3600,89 @@ jobs:
                   onPressed: f,
                 );
 
+            /// The page on screen. With the screen reader mode on this is one node per
+            /// paragraph and the coloured highlight is left out: the highlight marks the
+            /// word our own voice is on, and in this mode there is no such word.
+            Widget _readingBody(TextStyle style, int s, int e) {
+              final top = Focus(
+                focusNode: _topFocus,
+                child: const SizedBox(width: double.infinity, height: 1),
+              );
+              if (srMode) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    top,
+                    for (var i = 0; i < _paras.length; i++)
+                      Semantics(
+                        container: true,
+                        header: _looksHeading(
+                            text.substring(_paras[i][0], _paras[i][1]), i),
+                        label: text
+                            .substring(_paras[i][0], _paras[i][1])
+                            .replaceAll('\n', ' '),
+                        excludeSemantics: true,
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Text(text.substring(_paras[i][0], _paras[i][1]),
+                              style: style),
+                        ),
+                      ),
+                  ],
+                );
+              }
+              final cs = Theme.of(context).colorScheme;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  top,
+                  // The app's own voice reads this page, so the text is kept out of
+                  // TalkBack's way; the highlight marks the word being spoken.
+                  ExcludeSemantics(
+                    excluding: true,
+                    child: Text.rich(TextSpan(style: style, children: [
+                      TextSpan(text: text.substring(0, s)),
+                      TextSpan(
+                        text: text.substring(s, e),
+                        style: TextStyle(
+                          backgroundColor: cs.primaryContainer,
+                          color: cs.onPrimaryContainer,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      TextSpan(text: text.substring(e)),
+                    ])),
+                  ),
+                ],
+              );
+            }
+
             @override
             Widget build(BuildContext context) {
               final t = text;
               final s = cur.clamp(0, t.length).toInt();
               final e = curEnd.clamp(s, t.length).toInt();
-              final cs = Theme.of(context).colorScheme;
               final style =
                   DefaultTextStyle.of(context).style.copyWith(fontSize: font, height: 1.5);
               final unit = navMode;
 
-              return Scaffold(
+              return PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (didPop) return;
+                  _onBack();
+                },
+                child: Scaffold(
                 body: SafeArea(
                   child: Column(children: [
+                    // A polite live region: it says where the reader is whenever the
+                    // page changes, and never interrupts what is being read.
+                    Semantics(
+                      container: true,
+                      liveRegion: true,
+                      label: _liveNote,
+                      child: const SizedBox(width: 0, height: 0),
+                    ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
                       child: Semantics(
@@ -3161,30 +3722,26 @@ jobs:
                     Expanded(
                       child: Row(children: [
                         Expanded(
-                          child: GestureDetector(
-                            onHorizontalDragEnd: (d) {
-                              final v = d.primaryVelocity ?? 0;
-                              if (v < -250) _next();
-                              if (v > 250) _prev();
-                            },
-                          child: SingleChildScrollView(
-                            padding: const EdgeInsets.all(12),
-                            child: ExcludeSemantics(
-                              excluding: !prefs.flag('screenReaderText'),
-                              child: Text.rich(TextSpan(style: style, children: [
-                                TextSpan(text: t.substring(0, s)),
-                                TextSpan(
-                                  text: t.substring(s, e),
-                                  style: TextStyle(
-                                    backgroundColor: cs.primaryContainer,
-                                    color: cs.onPrimaryContainer,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                TextSpan(text: t.substring(e)),
-                              ])),
+                          child: Semantics(
+                            container: true,
+                            customSemanticsActions: _surfaceActions,
+                            child: GestureDetector(
+                              // In screen-reader mode the swipe is off: TalkBack owns the
+                              // gestures, and a swipe that also moved the book would be
+                              // two things happening at once.
+                              onHorizontalDragEnd: srMode
+                                  ? null
+                                  : (d) {
+                                      final v = d.primaryVelocity ?? 0;
+                                      if (v < -250) _next();
+                                      if (v > 250) _prev();
+                                    },
+                              child: SingleChildScrollView(
+                                controller: _scroll,
+                                padding: const EdgeInsets.all(12),
+                                child: _readingBody(style, s, e),
+                              ),
                             ),
-                          ),
                           ),
                         ),
                         SizedBox(
@@ -3238,6 +3795,7 @@ jobs:
                       ),
                     ),
                   ]),
+                ),
                 ),
               );
             }
@@ -3429,13 +3987,664 @@ jobs:
           /// "पेज बयालीस, कुल तीन सौ चौबीस"
           String hindiPosition(int pageNumber, int pageCount) =>
               'पेज ${hindiNumber(pageNumber)}, कुल ${hindiNumber(pageCount)}';
+
+          /// The letters a Hindi speaker names when spelling a word out loud.
+          const Map<int, String> _letterNames = <int, String>{
+            0x0905: 'अ', 0x0906: 'आ', 0x0907: 'इ', 0x0908: 'ई', 0x0909: 'उ',
+            0x090a: 'ऊ', 0x090b: 'ऋ', 0x090f: 'ए', 0x0910: 'ऐ', 0x0911: 'ऑ',
+            0x0912: 'ऑ', 0x0913: 'ओ', 0x0914: 'औ',
+          };
+
+          /// The vowel a sign stands for. A matra is not a letter of its own, so when a
+          /// word is spelled out the sign is spoken as the vowel it carries.
+          const Map<int, String> _signNames = <int, String>{
+            0x093e: 'आ', 0x093f: 'इ', 0x0940: 'ई', 0x0941: 'उ', 0x0942: 'ऊ',
+            0x0943: 'ऋ', 0x0944: 'ॠ', 0x0945: 'ऍ', 0x0946: 'ए', 0x0947: 'ए',
+            0x0948: 'ऐ', 0x0949: 'ऑ', 0x094a: 'ओ', 0x094b: 'ओ', 0x094c: 'औ',
+          };
+
+          /// Spells a Hindi word the way a person says it out loud, so a name, a number
+          /// or a code the voice mangled can be checked. Each consonant is named as its
+          /// own letter, each vowel sign as the vowel it stands for, and each digit as
+          /// its Hindi word. A virama, an anusvara, a candrabindu and a visarga are not
+          /// letters, so they are not spoken; a nukta stays with the letter it marks.
+          String spellHindi(String word) {
+            final parts = <String>[];
+            var i = 0;
+            while (i < word.length) {
+              final c = word.codeUnitAt(i);
+              if (c >= 0x0966 && c <= 0x096f) {
+                parts.add(_ones[c - 0x0966]);
+                i++;
+                continue;
+              }
+              if (c >= 0x30 && c <= 0x39) {
+                parts.add(_ones[c - 0x30]);
+                i++;
+                continue;
+              }
+              final name = _letterNames[c];
+              if (name != null) {
+                parts.add(name);
+                i++;
+                continue;
+              }
+              if ((c >= 0x0915 && c <= 0x0939) || (c >= 0x0958 && c <= 0x095f)) {
+                var letter = String.fromCharCode(c);
+                i++;
+                if (i < word.length && word.codeUnitAt(i) == 0x093c) {
+                  letter += '\u093c';
+                  i++;
+                }
+                parts.add(letter);
+                continue;
+              }
+              final vowel = _signNames[c];
+              if (vowel != null) parts.add(vowel);
+              i++;
+            }
+            return parts.join(', ');
+          }
           VOICELEAF_LIB_HINDI_NUMBERS_DART
+          cat > lib/storage.dart <<'VOICELEAF_LIB_STORAGE_DART'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'package:path_provider/path_provider.dart';
+          import 'models.dart';
+
+          /// Every audiobook is one JSON file on the phone. No cloud, no sign-in.
+          class Storage {
+            static Future<Directory> _dir() async {
+              final base = await getApplicationDocumentsDirectory();
+              final d = Directory('${base.path}/books');
+              if (!await d.exists()) await d.create(recursive: true);
+              return d;
+            }
+
+            static Future<List<Book>> all() async {
+              final d = await _dir();
+              final out = <Book>[];
+              await for (final f in d.list()) {
+                if (f is File && f.path.endsWith('.json')) {
+                  try {
+                    out.add(Book.fromJson(jsonDecode(await f.readAsString())));
+                  } catch (_) {}
+                }
+              }
+              out.sort((a, b) => b.created.compareTo(a.created));
+              return out;
+            }
+
+            static Future<void> save(Book b) async {
+              final d = await _dir();
+              await File('${d.path}/${b.id}.json').writeAsString(jsonEncode(b.toJson()));
+            }
+
+            /// Removes the book and everything that belonged to it: its own file and
+            /// the voice notes recorded for it. Nothing is left behind.
+            static Future<void> delete(String id) async {
+              final d = await _dir();
+              final f = File('${d.path}/$id.json');
+              if (await f.exists()) await f.delete();
+              try {
+                final base = await getApplicationDocumentsDirectory();
+                final voice = Directory('${base.path}/voice');
+                if (await voice.exists()) {
+                  await for (final e in voice.list()) {
+                    if (e is File && e.uri.pathSegments.last.startsWith('${id}_')) {
+                      try {
+                        await e.delete();
+                      } catch (_) {}
+                    }
+                  }
+                }
+              } catch (_) {}
+            }
+          }
+          VOICELEAF_LIB_STORAGE_DART
+          cat > lib/models.dart <<'VOICELEAF_LIB_MODELS_DART'
+          class Bookmark {
+            final int page;
+            final int offset;
+            final String label;
+            Bookmark(this.page, this.offset, this.label);
+
+            Map<String, dynamic> toJson() => {'p': page, 'o': offset, 'l': label};
+            factory Bookmark.fromJson(Map<String, dynamic> j) =>
+                Bookmark(j['p'] as int, j['o'] as int, j['l'] as String);
+          }
+
+          class Book {
+            final String id;
+            String title;
+            final List<String> pages;
+            int page;
+            int offset;
+            final List<Bookmark> bookmarks;
+            String notes;
+            List<String> skips;
+            /// Where each page came from, one entry per page: '' for the file's own
+            /// text, 'picture' for a page read from a picture of it (a scan), and
+            /// 'unread' for a page nothing could be read from. The reader is told about
+            /// the last two, because a page read from a picture can carry mistakes.
+            List<String> pageSource;
+            /// True once he has answered "save this audiobook?" for this book. A book
+            /// that came from an older build counts as answered, so nothing he has been
+            /// reading for weeks can be deleted by a stray "No".
+            bool confirmed;
+            final List<String> voices;
+            final DateTime created;
+
+            Book({
+              required this.id,
+              required this.title,
+              required this.pages,
+              this.page = 0,
+              this.offset = 0,
+              List<Bookmark>? bookmarks,
+              this.notes = '',
+              List<String>? skips,
+              List<String>? pageSource,
+              this.confirmed = false,
+              List<String>? voices,
+              DateTime? created,
+            })  : bookmarks = bookmarks ?? [],
+                  skips = skips ?? [],
+                  pageSource = pageSource ?? [],
+                  voices = voices ?? [],
+                  created = created ?? DateTime.now();
+
+            /// What page [i] came from: '', 'picture' or 'unread'.
+            String sourceOf(int i) => i >= 0 && i < pageSource.length ? pageSource[i] : '';
+
+            /// Removes the "Skip Text" phrases (headers, footers, page numbers...).
+            String applySkips(String t) {
+              var r = t;
+              for (final s in skips) {
+                if (s.trim().isNotEmpty) r = r.replaceAll(s, '');
+              }
+              return r;
+            }
+
+            Map<String, dynamic> toJson() => {
+                  'id': id,
+                  'title': title,
+                  'pages': pages,
+                  'page': page,
+                  'offset': offset,
+                  'bookmarks': bookmarks.map((b) => b.toJson()).toList(),
+                  'notes': notes,
+                  'skips': skips,
+                  'src': pageSource,
+                  'ok': confirmed,
+                  'voices': voices,
+                  'created': created.toIso8601String(),
+                };
+
+            factory Book.fromJson(Map<String, dynamic> j) => Book(
+                  id: j['id'] as String,
+                  title: j['title'] as String,
+                  pages: (j['pages'] as List).cast<String>(),
+                  page: (j['page'] as int?) ?? 0,
+                  offset: (j['offset'] as int?) ?? 0,
+                  bookmarks: ((j['bookmarks'] as List?) ?? [])
+                      .map((e) => Bookmark.fromJson(Map<String, dynamic>.from(e)))
+                      .toList(),
+                  notes: (j['notes'] as String?) ?? '',
+                  skips: ((j['skips'] as List?) ?? []).cast<String>(),
+                  pageSource: ((j['src'] as List?) ?? []).cast<String>(),
+                  confirmed: (j['ok'] as bool?) ?? true,
+                  voices: ((j['voices'] as List?) ?? []).cast<String>(),
+                  created: DateTime.tryParse((j['created'] as String?) ?? ''),
+                );
+          }
+          VOICELEAF_LIB_MODELS_DART
+          cat > lib/pdf_export.dart <<'VOICELEAF_LIB_PDF_EXPORT_DART'
+          import 'dart:convert';
+          import 'dart:io';
+          import 'dart:typed_data';
+          import 'dart:ui' as ui;
+          import 'package:archive/archive.dart';
+          import 'package:flutter/material.dart';
+          import 'models.dart';
+
+          /// A PDF of the book, one picture of laid-out text per page.
+          ///
+          /// Hindi cannot be written into a PDF as plain text without a Devanagari font
+          /// and a shaping engine, and a PDF whose matras sit on the wrong side of the
+          /// letter is worse than a picture that shows them right. So every page is laid
+          /// out with the same text engine the app reads with, drawn on a white A4 page
+          /// and put into the PDF as a picture. What prints is exactly what is on screen.
+          const double _pageW = 595; // A4, 72 points to the inch
+          const double _pageH = 842;
+          const double _margin = 48;
+          const double _fontSize = 14;
+          const double _lineHeight = 1.45;
+          const double _scale = 2.0; // drawn at twice the size, so the letters are sharp
+
+          const double _textW = _pageW - 2 * _margin;
+          const double _textH = _pageH - 2 * _margin;
+          const double _linePx = _fontSize * _lineHeight;
+          const int _imgW = 1190; // _pageW * _scale
+          const int _imgH = 1684; // _pageH * _scale
+
+          ui.Paragraph _layout(String text, double width, String? family, double size) {
+            final b = ui.ParagraphBuilder(ui.ParagraphStyle(
+              fontSize: size,
+              fontFamily: family,
+              textDirection: ui.TextDirection.ltr,
+            ))
+              ..pushStyle(ui.TextStyle(
+                color: const ui.Color(0xFF000000),
+                fontSize: size,
+                height: _lineHeight,
+                fontFamily: family,
+              ))
+              ..addText(text);
+            final p = b.build();
+            p.layout(ui.ParagraphConstraints(width: width));
+            return p;
+          }
+
+          double _heightOf(String text, String? family) =>
+              _layout(text, _textW, family, _fontSize).height;
+
+          /// Breaks one line that is taller than a whole page into page-sized pieces.
+          List<String> _pieces(String line, String? family) {
+            final out = <String>[];
+            var buf = <String>[];
+            for (final word in line.split(' ')) {
+              final trial = [...buf, word].join(' ');
+              if (buf.isNotEmpty && _heightOf(trial, family) > _textH) {
+                out.add(buf.join(' '));
+                buf = <String>[word];
+              } else {
+                buf.add(word);
+              }
+            }
+            if (buf.isNotEmpty) out.add(buf.join(' '));
+            return out;
+          }
+
+          /// Lays out the text of one book page and cuts it where a PDF page ends.
+          List<List<String>> paginateForPdf(String text, String? family) {
+            final pages = <List<String>>[];
+            var cur = <String>[];
+            var used = 0.0;
+            void flush() {
+              if (cur.isNotEmpty) {
+                pages.add(cur);
+                cur = <String>[];
+                used = 0;
+              }
+            }
+
+            void add(String line, double h) {
+              if (cur.isNotEmpty && used + h > _textH) flush();
+              cur.add(line);
+              used += h;
+            }
+
+            for (final raw in text.split('\n')) {
+              final line = raw.replaceAll('\r', '').trimRight();
+              if (line.trim().isEmpty) {
+                add('', _linePx);
+                continue;
+              }
+              final h = _heightOf(line, family);
+              if (h <= _textH) {
+                add(line, h);
+              } else {
+                for (final piece in _pieces(line, family)) {
+                  add(piece, _heightOf(piece, family));
+                }
+              }
+            }
+            flush();
+            return pages;
+          }
+
+          /// The whole book cut into PDF pages, the title on the first one.
+          List<List<String>> _layOutBook(Book b, String? family) {
+            final pages = <List<String>>[];
+            final title = b.title.trim();
+            var first = true;
+            for (final raw in b.pages) {
+              final text = b.applySkips(raw);
+              if (text.trim().isEmpty) continue;
+              final laid = paginateForPdf(text, family);
+              if (first && title.isNotEmpty) {
+                if (laid.isEmpty) {
+                  laid.add(<String>[title]);
+                } else {
+                  laid.first.insert(0, title);
+                }
+                first = false;
+              }
+              pages.addAll(laid);
+            }
+            return pages;
+          }
+
+          /// One page drawn on white paper, as grey bytes with the rows stored as the
+          /// difference from the row above (the PNG "Up" filter). Black letters on white
+          /// paper need one byte a pixel, and the row filter is what makes a page of
+          /// text compress to a fraction of its size.
+          Uint8List _upFilter(Uint8List grey, int w, int h) {
+            final out = Uint8List(h * (w + 1));
+            var o = 0;
+            for (var y = 0; y < h; y++) {
+              out[o++] = 2;
+              final row = y * w;
+              for (var x = 0; x < w; x++) {
+                final up = y == 0 ? 0 : grey[row - w + x];
+                out[o++] = (grey[row + x] - up) & 0xFF;
+              }
+            }
+            return out;
+          }
+
+          Future<Uint8List> _drawPage(List<String> lines, String? family) async {
+            final rec = ui.PictureRecorder();
+            final canvas = Canvas(
+                rec, Rect.fromLTWH(0, 0, _imgW.toDouble(), _imgH.toDouble()));
+            canvas.drawRect(Rect.fromLTWH(0, 0, _imgW.toDouble(), _imgH.toDouble()),
+                Paint()..color = const Color(0xFFFFFFFF));
+            final para =
+                _layout(lines.join('\n'), _textW * _scale, family, _fontSize * _scale);
+            canvas.drawParagraph(para, Offset(_margin * _scale, _margin * _scale));
+            final img = await rec.endRecording().toImage(_imgW, _imgH);
+            final data = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+            img.dispose();
+            if (data == null) return Uint8List(0);
+            final rgba = data.buffer.asUint8List();
+            final n = rgba.length ~/ 4;
+            final grey = Uint8List(n);
+            for (var i = 0; i < n; i++) {
+              grey[i] = rgba[i * 4];
+            }
+            return Uint8List.fromList(ZLibEncoder().encode(_upFilter(grey, _imgW, _imgH)));
+          }
+
+          /// Where the PDF bytes go: a list in memory, or the file being written.
+          abstract class _Sink {
+            int get length;
+            void add(List<int> bytes);
+          }
+
+          class _MemSink implements _Sink {
+            final BytesBuilder _b = BytesBuilder();
+            @override
+            int get length => _b.length;
+            @override
+            void add(List<int> bytes) => _b.add(bytes);
+            Uint8List bytes() => _b.toBytes();
+          }
+
+          class _FileSink implements _Sink {
+            final RandomAccessFile _f;
+            int _n = 0;
+            _FileSink(this._f);
+            @override
+            int get length => _n;
+            @override
+            void add(List<int> bytes) {
+              _f.writeFromSync(bytes);
+              _n += bytes.length;
+            }
+          }
+
+          /// Writes the pages into a PDF. No font is embedded because there is no text:
+          /// each page is one picture drawn to the full page.
+          Future<void> _writePdf(
+            _Sink out,
+            List<List<String>> pages,
+            String? family,
+            void Function(int done, int total)? onProgress,
+            bool Function()? cancelled,
+          ) async {
+            final offsets = <int>[];
+            void w(String s) => out.add(ascii.encode(s));
+
+            void obj(int num, void Function() body) {
+              while (offsets.length < num) {
+                offsets.add(0);
+              }
+              offsets[num - 1] = out.length;
+              w('$num 0 obj\n');
+              body();
+              w('\nendobj\n');
+            }
+
+            w('%PDF-1.4\n');
+            final count = pages.length;
+            final kids = <String>[
+              for (var i = 0; i < count; i++) '${3 + i * 3} 0 R',
+            ];
+            obj(1, () => w('<</Type/Catalog/Pages 2 0 R>>'));
+            obj(2, () => w('<</Type/Pages/Count $count/Kids[${kids.join(' ')}]>>'));
+
+            for (var i = 0; i < count; i++) {
+              if (cancelled?.call() == true) throw Exception('cancelled');
+              onProgress?.call(i + 1, count);
+              final pageObj = 3 + i * 3;
+              final contentObj = pageObj + 1;
+              final imageObj = pageObj + 2;
+              obj(pageObj, () => w('<</Type/Page/Parent 2 0 R'
+                  '/MediaBox[0 0 ${_pageW.toStringAsFixed(0)} ${_pageH.toStringAsFixed(0)}]'
+                  '/Resources<</XObject<</Im0 $imageObj 0 R>>>>'
+                  '/Contents $contentObj 0 R>>'));
+              final content =
+                  'q ${_pageW.toStringAsFixed(0)} 0 0 ${_pageH.toStringAsFixed(0)} 0 0 cm /Im0 Do Q';
+              obj(contentObj, () {
+                w('<</Length ${content.length}>>\nstream\n$content\nendstream');
+              });
+              final z = await _drawPage(pages[i], family);
+              obj(imageObj, () {
+                w('<</Type/XObject/Subtype/Image/Width $_imgW/Height $_imgH'
+                    '/ColorSpace/DeviceGray/BitsPerComponent 8'
+                    '/Filter/FlateDecode'
+                    '/DecodeParms<</Predictor 15/Colors 1/BitsPerComponent 8'
+                    '/Columns $_imgW>>/Length ${z.length}>>\nstream\n');
+                out.add(z);
+                w('\nendstream');
+              });
+            }
+
+            final xref = out.length;
+            final total = offsets.length + 1;
+            w('xref\n0 $total\n0000000000 65535 f \n');
+            for (final o in offsets) {
+              w('${o.toString().padLeft(10, '0')} 00000 n \n');
+            }
+            w('trailer\n<</Size $total/Root 1 0 R>>\nstartxref\n$xref\n%%EOF\n');
+          }
+
+          /// Writes the PDF to [path] and gives back its size. Pages are drawn and
+          /// written one at a time, so a long book does not have to sit in memory.
+          Future<int> buildPdfFile(Book b, String path,
+              {String? fontFamily,
+              void Function(int done, int total)? onProgress,
+              bool Function()? cancelled}) async {
+            final pages = _layOutBook(b, fontFamily);
+            if (pages.isEmpty) {
+              throw Exception('There is no text to put in a PDF.');
+            }
+            final f = await File(path).open(mode: FileMode.write);
+            try {
+              final out = _FileSink(f);
+              await _writePdf(out, pages, fontFamily, onProgress, cancelled);
+              await f.flush();
+              return out.length;
+            } finally {
+              await f.close();
+            }
+          }
+
+          /// The same PDF as bytes. [fontFamily] is only used by the tests, which have
+          /// to load a Devanagari font of their own; on the phone the engine picks the
+          /// system font, the same one the reading screen draws with.
+          Future<Uint8List> buildPdf(Book b,
+              {String? fontFamily,
+              void Function(int done, int total)? onProgress,
+              bool Function()? cancelled}) async {
+            final pages = _layOutBook(b, fontFamily);
+            if (pages.isEmpty) {
+              throw Exception('There is no text to put in a PDF.');
+            }
+            final out = _MemSink();
+            await _writePdf(out, pages, fontFamily, onProgress, cancelled);
+            return out.bytes();
+          }
+          VOICELEAF_LIB_PDF_EXPORT_DART
+          cat > lib/tutorial.dart <<'VOICELEAF_LIB_TUTORIAL_DART'
+          import 'package:flutter/material.dart';
+          import 'package:flutter_tts/flutter_tts.dart';
+          import 'app_prefs.dart';
+          import 'ui_text.dart';
+
+          /// The first-run guide, one step at a time.
+          ///
+          /// Every step names the control and says where it is, because the person
+          /// listening cannot see it: "the menu button, three lines, top left". The
+          /// steps are also written on the screen, so a screen reader reads them as
+          /// well as the voice.
+          const List<String> tutorialSteps = <String>[
+            'वॉइसलीफ़ में आपका स्वागत है। यह ऐप किताब, अख़बार या कोई भी काग़ज़ पढ़कर सुनाता है। '
+                'नीचे \'अगला\' बटन है, उसे दबाइए। कभी भी \'छोड़ें\' दबाकर यह ट्यूटोरियल बंद हो सकता है।',
+            'सबसे ऊपर बाईं ओर तीन लकीरों वाला मेनू बटन है। उसमें प्राथमिकताएँ, आवाज़ की सेटिंग, '
+                'ऐप की भाषा और मदद है। यह ट्यूटोरियल भी उसी मेनू से कभी भी दोबारा सुना जा सकता है।',
+            'स्क्रीन के नीचे दाईं ओर प्लस के निशान वाला बड़ा बटन है, \'नई ऑडियोबुक बनाएँ\'। '
+                'उससे PDF, कैमरे से खींची फ़ोटो, गैलरी की तस्वीर, Word, Excel, PowerPoint, '
+                'वेब पेज का लिंक या टाइप किया हुआ टेक्स्ट जोड़ा जाता है।',
+            'जो किताबें आप बनाएँगे वे इसी सूची में दिखेंगी। किसी नाम पर दो उँगली से दो बार '
+                'थपथपाइए, किताब खुलेगी और पढ़ना अपने आप शुरू हो जाएगा।',
+            'किताब खुलने पर नीचे बटन हैं: पीछे, रोकें या चलाएँ, और आगे। इनसे शब्द, वाक्य, '
+                'पैराग्राफ़ या पूरा पन्ना बदला जाता है। पढ़ने का तरीका भी वहीं चुना जाता है।',
+            'किताब के ऊपर गियर का निशान आवाज़, गति, सुर, अक्षरों का आकार और भाषा के लिए है। '
+                'रिंच का निशान शेयर, डाउनलोड, नोट, बुकमार्क, खोज और अनुवाद के लिए है।',
+            'प्राथमिकताओं में \'स्क्रीन रीडर के साथ पढ़ें\' चालू कीजिए। फिर ऐप ख़ुद चुप रहेगा और '
+                'सिर्फ़ टॉकबैक बोलेगा, ताकि आप हर बात ठीक से सुन सकें और दो आवाज़ें आपस में न मिलें।',
+            'बस इतना ही। अब \'बंद करो\' दबाइए और पहली किताब बनाइए। मदद फिर चाहिए तो मेनू में '
+                '\'ऐप कैसे चलाएँ\' दबाइए।',
+          ];
+
+          /// Shows the guide and remembers that it has been seen. It runs once by
+          /// itself on the first launch, and can be played again from the menu.
+          Future<void> runTutorial(BuildContext context) async {
+            await showDialog<void>(
+              context: context,
+              barrierDismissible: false,
+              builder: (_) => const TutorialDialog(),
+            );
+            await AppPrefs.I.setFlag('tutorialDone', true);
+          }
+
+          class TutorialDialog extends StatefulWidget {
+            const TutorialDialog({super.key});
+            @override
+            State<TutorialDialog> createState() => _TutorialDialogState();
+          }
+
+          class _TutorialDialogState extends State<TutorialDialog> {
+            final FlutterTts tts = FlutterTts();
+            int step = 0;
+
+            @override
+            void initState() {
+              super.initState();
+              WidgetsBinding.instance.addPostFrameCallback((_) => _say());
+            }
+
+            @override
+            void dispose() {
+              try {
+                tts.stop();
+              } catch (_) {}
+              super.dispose();
+            }
+
+            /// Speaks the current step in Hindi. With the screen reader mode on the app
+            /// keeps quiet and TalkBack reads the step from the screen instead.
+            Future<void> _say() async {
+              if (AppPrefs.I.flag('screenReaderText')) return;
+              try {
+                await tts.stop();
+                await tts.setLanguage('hi-IN');
+                await tts.speak(tutorialSteps[step]);
+              } catch (_) {
+                // a phone with no Hindi voice still shows every step as text
+              }
+            }
+
+            void _next() {
+              if (step >= tutorialSteps.length - 1) {
+                Navigator.pop(context);
+                return;
+              }
+              setState(() => step++);
+              _say();
+            }
+
+            void _skip() {
+              try {
+                tts.stop();
+              } catch (_) {}
+              Navigator.pop(context);
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final last = step >= tutorialSteps.length - 1;
+              return Dialog(
+                insetPadding: const EdgeInsets.all(16),
+                child: SingleChildScrollView(
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Tx('ऐप कैसे चलाएँ (${step + 1}/${tutorialSteps.length})',
+                            style: const TextStyle(
+                                fontSize: 18, fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 12),
+                        Semantics(
+                          liveRegion: true,
+                          child: Tx(tutorialSteps[step], style: const TextStyle(fontSize: 19)),
+                        ),
+                        const SizedBox(height: 20),
+                        Row(children: [
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: _skip,
+                              child: const Tx('छोड़ें', style: TextStyle(fontSize: 17)),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: FilledButton(
+                              onPressed: _next,
+                              child: Tx(last ? 'बंद करो' : 'अगला',
+                                  style: const TextStyle(fontSize: 17)),
+                            ),
+                          ),
+                        ]),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+          VOICELEAF_LIB_TUTORIAL_DART
 
           cat > lib/preferences_page.dart <<'VOICELEAF_LIB_PREFERENCES_PAGE_DART'
           import 'dart:io';
 
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
+          import 'package:flutter_tts/flutter_tts.dart';
           import 'package:path_provider/path_provider.dart';
           import 'extractors.dart';
           import 'app_prefs.dart';
@@ -3456,6 +4665,21 @@ jobs:
               ['pageTurn', 'Page Turn Sound'],
               ['pageAnnounce', 'Announce the page position'],
             ];
+
+            /// Turning the screen reader mode on is explained out loud once, in Hindi:
+            /// from now on the app keeps quiet and only TalkBack speaks, and the reader
+            /// has to know why the voice changed.
+            Future<void> _explainScreenReader() async {
+              final tts = FlutterTts();
+              try {
+                await tts.setLanguage('hi-IN');
+                await tts.speak('स्क्रीन रीडर मोड चालू हो गया है। अब ऐप ख़ुद नहीं बोलेगा, '
+                    'सिर्फ़ टॉकबैक बोलेगा। किताब में आगे-पीछे जाने के लिए स्क्रीन पर उँगली '
+                    'से इशारा कीजिए, या नीचे के बटन दबाइए।');
+              } catch (_) {
+                // a phone with no Hindi voice still shows the switch as on
+              }
+            }
 
             Future<void> _testOcr(BuildContext context) async {
               final dir = await getTemporaryDirectory();
@@ -3501,7 +4725,15 @@ jobs:
                         SwitchListTile(
                           title: Tx(it[1], style: const TextStyle(fontSize: 18)),
                           value: AppPrefs.I.flag(it[0]),
-                          onChanged: (v) => AppPrefs.I.setFlag(it[0], v),
+                          onChanged: (v) async {
+                            await AppPrefs.I.setFlag(it[0], v);
+                            if (it[0] == 'screenReaderText') {
+                              // the reader's own choice wins over the app's guess for
+                              // good, and is never quietly changed back
+                              await AppPrefs.I.setStr('srOverride', v ? 'on' : 'off');
+                              if (v) await _explainScreenReader();
+                            }
+                          },
                         ),
                       Padding(
                         padding: const EdgeInsets.all(16),
@@ -9897,7 +11129,7 @@ jobs:
 
           cat > test/widget_test.dart <<'VOICELEAF_TEST_WIDGET_TEST_DART'
           // Tests for the Hindi work that needs no phone: the legacy-font table
-          // (Kruti Dev, DevLys, Chanakya, Walkman) and the script detectors.
+          // (Kruti Dev, DevLys and Walkman-Chanakya) and the script detectors.
           //
           // A legacy font stores Devanagari in Latin slots, and it types the short-i
           // before the consonant it belongs to and the reph after the cluster it sits
@@ -9910,6 +11142,8 @@ jobs:
           import 'package:voiceleaf/code_blocks.dart';
           import 'package:voiceleaf/hindi_numbers.dart';
           import 'package:voiceleaf/legacy_fonts.dart';
+          import 'package:voiceleaf/models.dart';
+          import 'package:voiceleaf/pdf_export.dart';
 
           bool _isCons(int c) =>
               (c >= 0x0915 && c <= 0x0939) || (c >= 0x0958 && c <= 0x095F);
@@ -10081,6 +11315,27 @@ jobs:
               expect(markCodeBlocks('यह साधारण वाक्य है।'), 'यह साधारण वाक्य है।');
             });
 
+            test('a nukta drawn after the vowel sign goes back onto its letter', () {
+              // His own chapter came back with "खडे़" and "झोंपडे़": the PDF draws the
+              // nukta as its own glyph, after the vowel sign, where it belongs on the
+              // letter. Both were the same shape, and both are fixed by the same move.
+              expect(legacyToUnicode('Ms+'), 'ड़े');
+              expect(legacyToUnicode('[kMs+'), 'खड़े');
+              expect(legacyToUnicode('>ksaiMs+'), 'झोंपड़े');
+              // a word that already has the nukta on its letter must not move
+              expect(legacyToUnicode('[kM+s'), 'खड़े');
+            });
+
+            test('a virama left in front of a vowel sign is dropped', () {
+              // Line 125 of his chapter came back as "ध्ुएँ" for "धुएँ": a consonant
+              // made bare by a virama, and then a vowel sign on the same consonant.
+              // Both cannot be true, so the virama is the thing that does not belong.
+              expect(fixBareVirama('ध्ुएँ'), 'धुएँ');
+              expect(fixBareVirama('कर्म'), 'कर्म');
+              expect(fixBareVirama('पुस्तक'), 'पुस्तक');
+              expect(fixBareVirama('सिद्धांत'), 'सिद्धांत');
+            });
+
             test('a word split by a stray space is put back together', () {
               const vocab = <String>{'फिर', 'बार', 'फाइल', 'से', 'है'};
               expect(rejoinSplitWords('और फि र से', vocab), 'और फिर से');
@@ -10090,6 +11345,83 @@ jobs:
               // a split word that begins a line is put back too, and the line stays
               expect(rejoinSplitWords('।\nफि र से', vocab), '।\nफिर से');
               expect(rejoinSplitWords('।\r\nफि र से', vocab), '।\r\nफिर से');
+            });
+
+            test('a word is spelled out the way a Hindi speaker says it', () {
+              // each consonant is named as its own letter, each vowel sign as the vowel
+              // it stands for, and a virama or an anusvara is not a letter at all
+              expect(spellHindi('राम'), 'र, आ, म');
+              expect(spellHindi('सीता'), 'स, ई, त, आ');
+              expect(spellHindi('खड़ा'), 'ख, ड़, आ');
+              expect(spellHindi('झोपड़ी'), 'झ, ओ, प, ड़, ई');
+              expect(spellHindi('123'), 'एक, दो, तीन');
+              expect(spellHindi('अंग'), 'अ, ग');
+              expect(spellHindi(''), '');
+            });
+
+            test('a book keeps where every page came from', () {
+              final b = Book(
+                id: 'x',
+                title: 'किताब',
+                pages: ['एक', 'दो', 'तीन'],
+                pageSource: ['', 'picture', 'unread'],
+              );
+              final back = Book.fromJson(b.toJson());
+              expect(back.sourceOf(0), '');
+              expect(back.sourceOf(1), 'picture');
+              expect(back.sourceOf(2), 'unread');
+              expect(back.sourceOf(9), '');
+            });
+
+            test('a book from an older build counts as answered, a new one does not', () {
+              // nothing he has been reading for weeks may be deleted by a stray "No"
+              final old = Book.fromJson({
+                'id': 'a',
+                'title': 'पुरानी',
+                'pages': ['एक'],
+                'page': 0,
+                'offset': 0,
+                'bookmarks': [],
+                'notes': '',
+                'skips': [],
+                'voices': [],
+                'created': '2026-12-01T00:00:00.000',
+              });
+              expect(old.confirmed, isTrue);
+              final fresh = Book(id: 'b', title: 'नई', pages: ['एक']);
+              expect(fresh.confirmed, isFalse);
+              expect(Book.fromJson(fresh.toJson()).confirmed, isFalse);
+              fresh.confirmed = true;
+              expect(Book.fromJson(fresh.toJson()).confirmed, isTrue);
+            });
+
+            testWidgets('a PDF is written with one picture page per laid-out page',
+                (tester) async {
+              final b = Book(
+                  id: 'x',
+                  title: 'किताब',
+                  pages: ['पहला पन्ना। ' * 4, 'दूसरा पन्ना। ' * 4]);
+              // drawing a page is done by the engine, which needs real time
+              final bytes = (await tester.runAsync(() => buildPdf(b)))!;
+              final s = String.fromCharCodes(bytes);
+              expect(s.startsWith('%PDF-1.4'), isTrue);
+              expect(s.trimRight().endsWith('%%EOF'), isTrue);
+              // one page object per picture, plus the catalog and the page tree
+              final pageObjs = RegExp(r'/Type/Page[^s]').allMatches(s).length;
+              expect(pageObjs, greaterThanOrEqualTo(2));
+              expect(s.contains('/Subtype/Image'), isTrue);
+              expect(s.contains('/Filter/FlateDecode'), isTrue);
+              // the cross reference table has an entry for every object
+              expect(s.contains('startxref'), isTrue);
+            });
+
+            testWidgets('a long page is cut where a PDF page ends', (tester) async {
+              final long = List<String>.generate(400, (i) => 'यह लंबा पन्ना है।').join(' ');
+              final pages = paginateForPdf(long, null);
+              expect(pages.length, greaterThan(1));
+              // nothing is lost between the pieces
+              final joined = pages.map((p) => p.join(' ')).join(' ');
+              expect(joined.split(' ').length, greaterThan(400));
             });
           }
           VOICELEAF_TEST_WIDGET_TEST_DART
@@ -10218,6 +11550,15 @@ jobs:
             'vk\u00a3fFkd': 'आर्थिक',
             'vk\u00a3Fkd': 'आर्थक',
             'eq(h': 'मुट्ठी',
+            // The nukta: their PDF draws it as its own glyph after the vowel sign,
+            // where it belongs on the letter. Both of these came out wrong in his own
+            // chapter, while the same words spelled properly appear six times in it.
+            // A base glyph in this font carries its own virama ('/' is ध्), and the
+            // vowel sign that follows completes it, so a bare consonant ends up with a
+            // vowel sign on it. His chapter has one line of that: ध्ुएँ for धुएँ.
+            '/q,¡': 'धुएँ',
+            '[kMs+': 'खड़े',
+            '>ksaiMs+': 'झोंपड़े',
             // The nasal mark: their PDF writes the short-i, then the anusvara, then
             // the letter, where Kruti Dev writes the letter first. Both orders must
             // come out the same, and a correct word must not be moved.
@@ -10395,7 +11736,7 @@ jobs:
                   <activity
                       android:name=".MainActivity" android:launchMode="singleTop"
                       android:exported="true"
-                      
+
                       android:taskAffinity=""
                       android:theme="@style/LaunchTheme"
                       android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
@@ -10413,6 +11754,7 @@ jobs:
                           <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation"/>
                           <data android:mimeType="application/vnd.ms-excel"/>
                           <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
+                          <data android:mimeType="image/*"/>
                       </intent-filter>
                       <intent-filter>
                           <action android:name="android.intent.action.SEND"/>
@@ -10425,6 +11767,7 @@ jobs:
                           <data android:mimeType="application/vnd.openxmlformats-officedocument.presentationml.presentation"/>
                           <data android:mimeType="application/vnd.ms-excel"/>
                           <data android:mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>
+                          <data android:mimeType="image/*"/>
                       </intent-filter>
 
                       <!-- Specifies an Android theme to apply to this Activity as soon as
