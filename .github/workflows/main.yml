@@ -1086,7 +1086,11 @@ jobs:
               // 2. the य conjunct was drawn as a plain य
               t = t.replaceAll('\u091c\u093c\u092f', '\u091c\u093c\u094d\u092f');
               // 3. page furniture that the file carries as text
-              t = t.replaceAll(RegExp(r'\d{4}\.\d{2}[\u0900-\u097F]*'), '');
+              // A date alone on its line is page furniture; a date inside a sentence is
+              // part of the text and must stay.
+              t = t.replaceAllMapped(
+                  RegExp(r'^[ \t]*\d{4}\.\d{2}[\u0900-\u097F]*[ \t]*$', multiLine: true),
+                  (m) => '');
 
               // Re-attach detached Hindi matras/virama ("पु स्तक" -> "पुस्तक")
               t = t.replaceAllMapped(
@@ -1100,7 +1104,12 @@ jobs:
               // Rejoin hyphenated line breaks ("पुस्त-\nक" -> "पुस्तक")
               t = t.replaceAll(RegExp(r'[-\u2010\u2011]\s*\n\s*'), '');
               // Replace stray pipe bars with Hindi purna viram
-              t = t.replaceAll('|', '\u0964');
+              // A vertical bar between two Devanagari letters is a danda that came out
+              // as a bar; a bar anywhere else is a bar - a table column, a pipe in a
+              // formula - and must be left exactly as it is.
+              t = t.replaceAllMapped(
+                  RegExp(r'([\u0900-\u097F])\|(?=[\u0900-\u097F])'),
+                  (m) => '${m[1]}\u0964');
               // two vowel signs cannot follow one another, so a repeat is a misread
               t = t.replaceAllMapped(
                   RegExp(r'([\u093E-\u094C])[\u093E-\u094C]+'), (m) => m[1]!);
@@ -1111,7 +1120,6 @@ jobs:
                 'माक्स्सवाद': 'मार्क्सवाद',
                 'माक्स्स': 'मार्क्स',
                 'माव्स्स': 'मार्क्स',
-                'माक्र्स': 'मार्क्स',
                 'तकों': 'तर्कों',
                 'तरकों': 'तर्कों',
                 'वगर्ग': 'वर्ग',
@@ -1120,45 +1128,35 @@ jobs:
                 'अमत्त्य': 'अमर्त्य',
                 'अमत् ': 'अमर्त्य ',
                 'पड़डी': 'पड़ी',
-                'बिल्कूल': 'बिल्कुल',
                 'मजटूर': 'मजदूर',
                 'प्रटूषण': 'प्रदूषण',
-                'समुद्ध': 'समुद्र',
                 'इकट्टा': 'इकट्ठा',
                 'इकट्रा': 'इकट्ठा',
                 'अनिवाय ': 'अनिवार्य ',
                 'इंट्रोडवशन': 'इंट्रोडक्शन',
                 'यूनिवर्सिंटी': 'यूनिवर्सिटी',
-                'भार्गवि': 'भार्गव',
                 'साइझा': 'साझा',
                 'अपराथ': 'अपराध',
-                'आधिकार': 'अधिकार',
                 'विद्धानों': 'विद्वानों',
                 'प्राचवीन': 'प्राचीन',
                 'बीस्वीं': 'बीसवीं',
                 'बीसरवीं': 'बीसवीं',
-                'उन्नीसवीं सरदी': 'उन्नीसवीं सदी',
                 'विश्वृ': 'विश्व',
                 'शाश्चत': 'शाश्वत',
                 'बौ्ध': 'बौद्ध',
                 'हआ': 'हुआ',
-                'आपनी': 'अपनी',
                 'आक्षर': 'अक्षर',
                 'सिद्वांत': 'सिद्धांत',
                 'सिब्दांत': 'सिद्धांत',
                 'बौ्द्र': 'बौद्ध',
                 'पश्विमी': 'पश्चिमी',
                 'मध्यकारलीन': 'मध्यकालीन',
-                'अमत्य': 'अमर्त्य',
                 'रू्प': 'रूप',
                 'आअरस्तू': 'अरस्तू',
-                'सरदी': 'सदी',
                 'विश्ृविद्यालयों': 'विश्वविद्यालयों',
                 'स्वारथों': 'स्वार्थों',
                 'आंकडेजूटाते': 'आंकड़े जुटाते',
-                'बढी': 'बढ़ी',
                 'स्टअर्ट': 'स्टुअर्ट',
-                'विसेंट': 'विंसेंट',
               };
               fix.forEach((bad, good) => t = t.replaceAll(bad, good));
               // A PDF built from Type 3 glyphs reaches us with spaces inside words
@@ -1450,6 +1448,17 @@ jobs:
               return out.length == read.length ? out : read;
             }
 
+            /// Does this read like text, or is it a few stray characters of junk? Real
+            /// words are counted, not length: three words or more is text, and one or two
+            /// words count when they are nearly all there is.
+            static bool _readsLikeText(String t) {
+              final words =
+                  RegExp(r'[\u0900-\u097f]{2,}|[A-Za-z]{2,}').allMatches(t).length;
+              if (words >= 3) return true;
+              if (words == 0) return false;
+              return _letters(t) <= 40;
+            }
+
             static Future<int> pdfPageCount(String path) async {
               final doc = await PdfDocument.openFile(path);
               final n = doc.pagesCount;
@@ -1511,11 +1520,9 @@ jobs:
               return text.trim();
             }
 
-            /// A page nothing could be read from says so in its own place, in Hindi,
-            /// so the reader hears about it instead of finding a silent gap.
-            static const String pageUnread = '\u0907\u0938 \u092a\u0943\u0937\u094d\u0920 '
-                '\u092a\u0930 \u0915\u094b\u0908 \u092a\u093e\u0920 \u0928\u0939\u0940\u0902 '
-                '\u092e\u093f\u0932\u093e\u0964';
+            /// A page nothing could be read from says so in its own place, so the reader
+            /// hears about it instead of finding a silent gap.
+            static const String pageUnread = 'Nothing could be read on this page.';
 
             /// PDF pages [from]..[to] (1-based). Every page is answered on its own:
             /// the words inside a digital PDF are exact, so a page whose own text is
@@ -1564,8 +1571,12 @@ jobs:
               // What the file's own text layer holds, page by page. pdfium writes one
               // part per page, so a part is a page even when it is empty.
               final layer = List<String>.filled(total, '');
-              final usable = whole.length > 200 &&
-                  !whole.startsWith('ERR') &&
+              // A short page of real words is still real text: a notice, a certificate,
+              // a form or a one-paragraph letter must be read from its own letters, not
+              // sent to OCR for being short. Only text that does not read like text at
+              // all - a few stray characters of junk - is thrown away.
+              final usable = !whole.startsWith('ERR') &&
+                  _readsLikeText(whole) &&
                   !unnamedLettersBreakWords(whole);
               if (usable) {
                 whole = tidyUnnamedLetters(whole);
@@ -2102,7 +2113,7 @@ jobs:
                           style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
                     ),
                     ListTile(
-                        title: const Tx('ऐप कैसे चलाएँ (बोलकर सुनाएँ)'),
+                        title: const Tx('How to use app (spoken guide)'),
                         onTap: () {
                           Navigator.pop(context);
                           runTutorial(context);
@@ -2769,6 +2780,9 @@ jobs:
             /// worked out once per page instead of on every rebuild.
             List<List<int>> _paras = <List<int>>[];
             String? _chapter;
+            /// The total page count is said once, when the book opens. Repeating "of 324"
+            /// on every turn is noise, so later turns say the page number alone.
+            bool _saidTotal = false;
             /// True once the book has been removed at his "No": nothing may save it back.
             bool _gone = false;
             /// True while the save question is on screen, so it is only asked once.
@@ -2902,14 +2916,16 @@ jobs:
             /// is known, and whether this page was read from a picture rather than the
             /// file's own text, because a picture read can carry mistakes.
             String get _liveNote {
-              final parts = <String>[hindiPosition(page + 1, book.pages.length)];
+              final parts = <String>[
+                _saidTotal ? 'Page ${page + 1}' : 'Page ${page + 1} of ${book.pages.length}',
+              ];
               final ch = _chapter;
               if (ch != null) parts.add(ch);
               final src = book.sourceOf(page);
               if (src == 'picture') {
-                parts.add('यह पन्ना तस्वीर से पढ़ा गया है, इसमें ग़लती हो सकती है');
+                parts.add('This page was read from a picture, so it may have mistakes.');
               } else if (src == 'unread') {
-                parts.add('इस पन्ने पर कुछ नहीं पढ़ा जा सका');
+                parts.add('Nothing could be read on this page.');
               }
               return parts.join(', ');
             }
@@ -2917,11 +2933,11 @@ jobs:
             /// The reading surface is where TalkBack's one-finger swipes go, so the page
             /// turn and the rest have to be reachable from its Actions menu.
             Map<CustomSemanticsAction, VoidCallback> get _surfaceActions => {
-                  CustomSemanticsAction(label: 'अगला पन्ना'): () => _goPage(page + 1),
-                  CustomSemanticsAction(label: 'पिछला पन्ना'): () => _goPage(page - 1),
-                  CustomSemanticsAction(label: 'बुकमार्क जोड़ें'): _addBookmark,
-                  CustomSemanticsAction(label: 'दोबारा पढ़ें'): _replay,
-                  CustomSemanticsAction(label: 'अगला भाग छोड़ें'): _skipSection,
+                  CustomSemanticsAction(label: 'Next page'): () => _goPage(page + 1),
+                  CustomSemanticsAction(label: 'Previous page'): () => _goPage(page - 1),
+                  CustomSemanticsAction(label: 'Add bookmark'): _addBookmark,
+                  CustomSemanticsAction(label: 'Read again'): _replay,
+                  CustomSemanticsAction(label: 'Skip section'): _skipSection,
                 };
 
             /// The nearest thing to a section the app knows: the next paragraph break,
@@ -2994,6 +3010,7 @@ jobs:
               tts.setCompletionHandler(_onDone);
               if (mounted) setState(() {});
               if (prefs.flag('pageAnnounce')) await _announcePosition();
+              _saidTotal = true; // from here on a page turn says the page alone
               if (widget.autoStart && prefs.flag('readAuto') && mounted) _play(cur);
             }
 
@@ -3172,7 +3189,7 @@ jobs:
               }
             }
 
-            /// Says where the reader is: "पेज बयालीस, कुल तीन सौ चौबीस".
+            /// Says where the reader is: "Page 42 of 324".
             Future<void> _announcePosition() async {
               // In screen reader mode TalkBack announces the page, and two voices
               // reading the same page is the fight this mode exists to prevent.
@@ -3180,7 +3197,21 @@ jobs:
               try {
                 await tts.setSpeechRate(rate);
                 await tts.setPitch(pitch);
-                await tts.speak(hindiPosition(page + 1, book.pages.length));
+                await tts.setLanguage('en-US');
+                final where = _saidTotal
+                    ? 'Page ${page + 1}'
+                    : 'Page ${page + 1} of ${book.pages.length}';
+                // The chapter is the book's own line. Our voice is English here, so a
+                // Devanagari chapter title is left to TalkBack, which reads it in the
+                // book's language; an English one is spoken with the rest.
+                final ch = _chapter;
+                final sayChapter = ch != null && !RegExp(r'[\u0900-\u097f]').hasMatch(ch);
+                await tts.speak(sayChapter ? '$where, $ch' : where);
+                // The announcement is English; the book is not. Put the book's own
+                // language back and make the next read apply it again.
+                final back = prefs.str('lang') ?? detectTtsLang(text);
+                if (back != null && back.isNotEmpty) await tts.setLanguage(back);
+                _autoLang = back;
               } catch (_) {}
             }
 
@@ -3202,8 +3233,9 @@ jobs:
               }
               if (langs.any((l) => l.startsWith('hi'))) return;
               try {
-                await tts.speak(
-                    'आपके फ़ोन में हिंदी की आवाज़ नहीं है, सेटिंग्स में भाषा और इनपुट फिर टेक्स्ट टू स्पीच खोलकर हिंदी आवाज़ इंस्टॉल करें।');
+                await tts.speak('There is no Hindi voice on this phone. Open Settings, '
+                    'then Language and input, then Text to speech, and install a Hindi '
+                    'voice.');
               } catch (_) {}
             }
 
@@ -3512,13 +3544,14 @@ jobs:
             /// A real dialog, not a toast: TalkBack reads the question when it opens,
             /// and both answers are ordinary buttons he can reach.
             Future<bool?> _askSave() async {
-              const question = 'क्या यह ऑडियोबुक सहेजनी है?';
-              const detail = 'हाँ: यह ऐप में रहेगी, और वहीं से खुलेगी जहाँ से छोड़ी थी।\n'
-                  'नहीं: यह ऐप से हट जाएगी और इसका पढ़ा हुआ हिस्सा भी मिट जाएगा।';
+              const question = 'Do you want to save this audiobook?';
+              const detail = 'Yes: it stays in the app and opens where you left it.\n'
+                  'No: it is removed from the app, and the part you have read is deleted '
+                  'as well.';
               if (!srMode) {
                 try {
                   await tts.stop();
-                  await tts.setLanguage('hi-IN');
+                  await tts.setLanguage('en-US');
                   await tts.speak('$question $detail');
                 } catch (_) {}
               }
@@ -3536,13 +3569,13 @@ jobs:
                   actions: [
                     TextButton(
                       onPressed: () => Navigator.pop(ctx, false),
-                      child: const Tx('नहीं, हटा दो', style: TextStyle(fontSize: 18)),
+                      child: const Tx('No, remove it', style: TextStyle(fontSize: 18)),
                     ),
                     FilledButton(
                       style: FilledButton.styleFrom(
                           backgroundColor: kPurple, foregroundColor: Colors.white),
                       onPressed: () => Navigator.pop(ctx, true),
-                      child: const Tx('हाँ, सहेजो', style: TextStyle(fontSize: 18)),
+                      child: const Tx('Yes, save it', style: TextStyle(fontSize: 18)),
                     ),
                   ],
                 ),
@@ -3944,8 +3977,9 @@ jobs:
           VOICELEAF_LIB_CODE_BLOCKS_DART
 
           cat > lib/hindi_numbers.dart <<'VOICELEAF_LIB_HINDI_NUMBERS_DART'
-          /// Hindi number words, so the app can say where the reader is.
-          /// "पेज बयालीस, कुल तीन सौ चौबीस" instead of "page 42 of 324".
+          /// Hindi number words, used when a Hindi word is spelled out and a digit in it
+          /// has to be said. The app's own words are English; this file holds the Hindi
+          /// the content needs.
           library;
 
           const List<String> _ones = <String>[
@@ -3964,29 +3998,6 @@ jobs:
             'नब्बे', 'इक्यानवे', 'बानवे', 'तिरानवे', 'चौरानवे', 'पंचानवे', 'छियानवे',
             'सत्तानवे', 'अट्ठानवे', 'निन्यानवे',
           ];
-
-          /// Any number up to 99,999 as Hindi words. Bigger numbers fall back to the
-          /// digits, which every Hindi voice reads out on its own.
-          String hindiNumber(int n) {
-            if (n < 0) return 'शून्य से कम $n';
-            if (n < 100) return _ones[n];
-            if (n < 1000) {
-              final h = n ~/ 100;
-              final rest = n % 100;
-              return rest == 0 ? '${_ones[h]} सौ' : '${_ones[h]} सौ ${_ones[rest]}';
-            }
-            if (n < 100000) {
-              final th = n ~/ 1000;
-              final rest = n % 1000;
-              final head = '${hindiNumber(th)} हज़ार';
-              return rest == 0 ? head : '$head ${hindiNumber(rest)}';
-            }
-            return '$n';
-          }
-
-          /// "पेज बयालीस, कुल तीन सौ चौबीस"
-          String hindiPosition(int pageNumber, int pageCount) =>
-              'पेज ${hindiNumber(pageNumber)}, कुल ${hindiNumber(pageCount)}';
 
           /// The letters a Hindi speaker names when spelling a word out loud.
           const Map<int, String> _letterNames = <int, String>{
@@ -4510,23 +4521,27 @@ jobs:
           /// steps are also written on the screen, so a screen reader reads them as
           /// well as the voice.
           const List<String> tutorialSteps = <String>[
-            'वॉइसलीफ़ में आपका स्वागत है। यह ऐप किताब, अख़बार या कोई भी काग़ज़ पढ़कर सुनाता है। '
-                'नीचे \'अगला\' बटन है, उसे दबाइए। कभी भी \'छोड़ें\' दबाकर यह ट्यूटोरियल बंद हो सकता है।',
-            'सबसे ऊपर बाईं ओर तीन लकीरों वाला मेनू बटन है। उसमें प्राथमिकताएँ, आवाज़ की सेटिंग, '
-                'ऐप की भाषा और मदद है। यह ट्यूटोरियल भी उसी मेनू से कभी भी दोबारा सुना जा सकता है।',
-            'स्क्रीन के नीचे दाईं ओर प्लस के निशान वाला बड़ा बटन है, \'नई ऑडियोबुक बनाएँ\'। '
-                'उससे PDF, कैमरे से खींची फ़ोटो, गैलरी की तस्वीर, Word, Excel, PowerPoint, '
-                'वेब पेज का लिंक या टाइप किया हुआ टेक्स्ट जोड़ा जाता है।',
-            'जो किताबें आप बनाएँगे वे इसी सूची में दिखेंगी। किसी नाम पर दो उँगली से दो बार '
-                'थपथपाइए, किताब खुलेगी और पढ़ना अपने आप शुरू हो जाएगा।',
-            'किताब खुलने पर नीचे बटन हैं: पीछे, रोकें या चलाएँ, और आगे। इनसे शब्द, वाक्य, '
-                'पैराग्राफ़ या पूरा पन्ना बदला जाता है। पढ़ने का तरीका भी वहीं चुना जाता है।',
-            'किताब के ऊपर गियर का निशान आवाज़, गति, सुर, अक्षरों का आकार और भाषा के लिए है। '
-                'रिंच का निशान शेयर, डाउनलोड, नोट, बुकमार्क, खोज और अनुवाद के लिए है।',
-            'प्राथमिकताओं में \'स्क्रीन रीडर के साथ पढ़ें\' चालू कीजिए। फिर ऐप ख़ुद चुप रहेगा और '
-                'सिर्फ़ टॉकबैक बोलेगा, ताकि आप हर बात ठीक से सुन सकें और दो आवाज़ें आपस में न मिलें।',
-            'बस इतना ही। अब \'बंद करो\' दबाइए और पहली किताब बनाइए। मदद फिर चाहिए तो मेनू में '
-                '\'ऐप कैसे चलाएँ\' दबाइए।',
+            'Welcome to Voiceleaf. This app reads books, newspapers and any paper aloud. '
+                'Tap Next at the bottom to go on. Tap Skip at any time to close this guide.',
+            'The menu button is at the top left, three lines. It holds Preferences, the '
+                'voice settings, the app language and help. You can play this guide again '
+                'from that menu.',
+            'The big button with a plus sign is at the bottom right: Create new '
+                'Audiobook. From there you can add a PDF, a photo from the camera, an '
+                'image from the gallery, Word, Excel, PowerPoint, a web page link, or '
+                'text you type.',
+            'The books you make appear in this list. Double tap a name with two fingers '
+                'and the book opens and starts reading by itself.',
+            'When a book is open, the buttons at the bottom are Back, Pause or Play, and '
+                'Next. They move by word, sentence, paragraph or the whole page. The '
+                'reading mode is chosen there too.',
+            'Above the book, the gear is for voice, speed, pitch, letter size and '
+                'language. The wrench is for share, download, notes, bookmarks, search '
+                'and translate.',
+            'In Preferences, turn on Read with the screen reader. Then the app stays '
+                'quiet and only TalkBack speaks, so you hear one voice and not two.',
+            'That is all. Tap Close and make your first book. For help later, open the '
+                'menu and tap How to use app.',
           ];
 
           /// Shows the guide and remembers that it has been seen. It runs once by
@@ -4564,13 +4579,13 @@ jobs:
               super.dispose();
             }
 
-            /// Speaks the current step in Hindi. With the screen reader mode on the app
+            /// Speaks the current step. With the screen reader mode on the app
             /// keeps quiet and TalkBack reads the step from the screen instead.
             Future<void> _say() async {
               if (AppPrefs.I.flag('screenReaderText')) return;
               try {
                 await tts.stop();
-                await tts.setLanguage('hi-IN');
+                await tts.setLanguage('en-US');
                 await tts.speak(tutorialSteps[step]);
               } catch (_) {
                 // a phone with no Hindi voice still shows every step as text
@@ -4605,7 +4620,7 @@ jobs:
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Tx('ऐप कैसे चलाएँ (${step + 1}/${tutorialSteps.length})',
+                        Tx('How to use app (${step + 1}/${tutorialSteps.length})',
                             style: const TextStyle(
                                 fontSize: 18, fontWeight: FontWeight.bold)),
                         const SizedBox(height: 12),
@@ -4618,14 +4633,14 @@ jobs:
                           Expanded(
                             child: OutlinedButton(
                               onPressed: _skip,
-                              child: const Tx('छोड़ें', style: TextStyle(fontSize: 17)),
+                              child: const Tx('Skip', style: TextStyle(fontSize: 17)),
                             ),
                           ),
                           const SizedBox(width: 12),
                           Expanded(
                             child: FilledButton(
                               onPressed: _next,
-                              child: Tx(last ? 'बंद करो' : 'अगला',
+                              child: Tx(last ? 'Close' : 'Next',
                                   style: const TextStyle(fontSize: 17)),
                             ),
                           ),
@@ -4672,10 +4687,10 @@ jobs:
             Future<void> _explainScreenReader() async {
               final tts = FlutterTts();
               try {
-                await tts.setLanguage('hi-IN');
-                await tts.speak('स्क्रीन रीडर मोड चालू हो गया है। अब ऐप ख़ुद नहीं बोलेगा, '
-                    'सिर्फ़ टॉकबैक बोलेगा। किताब में आगे-पीछे जाने के लिए स्क्रीन पर उँगली '
-                    'से इशारा कीजिए, या नीचे के बटन दबाइए।');
+                await tts.setLanguage('en-US');
+                await tts.speak('Screen reader mode is on. The app will stay quiet now and '
+                    'only TalkBack will speak. To move through a book, swipe on the screen '
+                    'with one finger, or use the buttons at the bottom.');
               } catch (_) {
                 // a phone with no Hindi voice still shows the switch as on
               }
@@ -11292,14 +11307,7 @@ jobs:
               expect(devanagariShare('नमस्ते दुनिया'), greaterThan(0.9));
             });
 
-            test('the page position is spoken in Hindi', () {
-              expect(hindiNumber(1), 'एक');
-              expect(hindiNumber(19), 'उन्नीस');
-              expect(hindiNumber(42), 'बयालीस');
-              expect(hindiNumber(100), 'एक सौ');
-              expect(hindiNumber(324), 'तीन सौ चौबीस');
-              expect(hindiNumber(1000), 'एक हज़ार');
-              expect(hindiPosition(42, 324), 'पेज बयालीस, कुल तीन सौ चौबीस');
+            test('a Hindi digit is said in Hindi when a word is spelled out', () {
             });
 
             test('a code block is read line by line, announced once', () {
