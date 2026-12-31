@@ -9270,7 +9270,12 @@ jobs:
                       val keyProps = java.util.Properties()
                       val keyFile = rootProject.file("key.properties")
                       if (keyFile.exists()) {
-                          keyFile.inputStream().use { keyProps.load(it) }
+                          val keyStream = keyFile.inputStream()
+                          try {
+                              keyProps.load(keyStream)
+                          } finally {
+                              keyStream.close()
+                          }
                       }
                       storeFile = file(keyProps.getProperty("storeFile", "shravix.jks"))
                       storePassword = keyProps.getProperty("storePassword", "")
@@ -10873,10 +10878,13 @@ jobs:
           done
           exit 0
 
-      # One APK that fits every phone. If the build fails, the last lines of
-      # the build are put on the run page as an error, so the reason can be
-      # read without digging through the whole log.
-      - name: Build the APK
+      # Three APKs: one that fits every phone, and one per chip for the two
+      # kinds of phone in use. The universal one carries the highest version
+      # code, so a phone that has a per-chip build can still update to it:
+      # Flutter numbers a per-chip APK as the chip number times 1000 plus the
+      # build number, so the three codes run universal > arm64-v8a >
+      # armeabi-v7a, and every one of them rises by one with each run.
+      - name: Build the APKs
         run: |
           set -o pipefail
           # The version code must never go backwards, or Android refuses to
@@ -10884,54 +10892,102 @@ jobs:
           # Every build before this one was split per ABI, and Flutter numbers a
           # split APK as the ABI number times 1000 plus the build number, so the
           # last build of the old app (run 148, arm64-v8a) is versionCode 2148.
-          # Adding that same 2000 puts this single APK ahead of every old build,
-          # and it still rises by one with each run.
-          BUILD_NUMBER=$(( 2000 + ${{ github.run_number }} ))
-          echo "versionCode will be $BUILD_NUMBER"
+          # Adding that same 2000 keeps this run ahead of every old build, and
+          # it still rises by one with each run.
+          BASE=$(( 2000 + ${{ github.run_number }} ))
+          UNIVERSAL=$(( BASE + 3000 ))
+          echo "versionCode: universal $UNIVERSAL, arm64-v8a $(( BASE + 2000 )), armeabi-v7a $(( BASE + 1000 ))"
           # A fresh runner downloads Gradle and its plugins before it can build
           # anything, and a hiccup there looks exactly like a broken build. Three
           # tries, then the real reason is reported.
-          ok=0
-          for attempt in 1 2 3; do
-            echo "===== build attempt $attempt ====="
-            if flutter build apk --release --build-number="$BUILD_NUMBER" 2>&1 | tee /tmp/build.log; then
-              ok=1
-              break
+          build_apk () {
+            label="$1"
+            shift
+            ok=0
+            for attempt in 1 2 3; do
+              echo "===== $label build attempt $attempt ====="
+              if flutter build apk --release "$@" 2>&1 | tee "/tmp/build-$label.log"; then
+                ok=1
+                break
+              fi
+              echo "$label attempt $attempt failed"
+              if [ "$attempt" != "3" ]; then
+                echo "waiting 20 seconds before trying again"
+                sleep 20
+              fi
+            done
+            if [ "$ok" != "1" ]; then
+              echo "----- last 60 lines of the $label build -----"
+              tail -60 "/tmp/build-$label.log"
+              REASON=$(grep -vE "^[[:space:]]*$" "/tmp/build-$label.log" | tail -25 | paste -sd' ' - | cut -c1-1000)
+              if [ -z "$REASON" ]; then
+                REASON="see the last lines of the $label build in the log"
+              fi
+              echo "::error title=The APK build failed ($label)::$REASON"
+              exit 1
             fi
-            echo "attempt $attempt failed"
-            if [ "$attempt" != "3" ]; then
-              echo "waiting 20 seconds before trying again"
-              sleep 20
+          }
+          build_apk universal --build-number="$UNIVERSAL"
+          cp build/app/outputs/flutter-apk/app-release.apk shravix-universal.apk
+          build_apk abi --build-number="$BASE" --split-per-abi --target-platform android-arm64,android-arm
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk shravix-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk shravix-armeabi-v7a.apk
+          ls -l shravix-*.apk
+
+      # The three files must exist and their version codes must be in the
+      # order the update path needs: universal highest, then arm64-v8a, then
+      # armeabi-v7a. The codes are printed on the run page, so the order can
+      # be read there without opening the log.
+      - name: Check the three APKs
+        run: |
+          set -e
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort | tail -1)
+          for f in shravix-universal.apk shravix-arm64-v8a.apk shravix-armeabi-v7a.apk; do
+            if [ ! -s "$f" ]; then
+              echo "::error title=Missing APK::$f was not produced"
+              exit 1
             fi
           done
-          if [ "$ok" != "1" ]; then
-            echo "----- last 60 lines of the build -----"
-            tail -60 /tmp/build.log
-            REASON=$(grep -vE "^[[:space:]]*$" /tmp/build.log | tail -25 | paste -sd' ' - | cut -c1-1000)
-            if [ -z "$REASON" ]; then
-              REASON="see the last lines of the build in the log"
-            fi
-            echo "::error title=The APK build failed::$REASON"
+          if [ -z "$AAPT" ]; then
+            echo "::warning title=Version codes::aapt2 was not found, so the version codes were not read back"
+            exit 0
+          fi
+          UNI=$("$AAPT" dump badging shravix-universal.apk 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+          A64=$("$AAPT" dump badging shravix-arm64-v8a.apk 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+          V7A=$("$AAPT" dump badging shravix-armeabi-v7a.apk 2>/dev/null | sed -n "s/.*versionCode='\([0-9]*\)'.*/\1/p" | head -1)
+          echo "::notice title=Version codes::universal $UNI, arm64-v8a $A64, armeabi-v7a $V7A"
+          if [ -z "$UNI" ] || [ -z "$A64" ] || [ -z "$V7A" ]; then
+            echo "::warning title=Version codes::one of the three version codes could not be read"
+            exit 0
+          fi
+          if [ "$UNI" -le "$A64" ] || [ "$A64" -le "$V7A" ]; then
+            echo "::error title=Version codes::the order is wrong (universal $UNI, arm64-v8a $A64, armeabi-v7a $V7A), so an update would be refused"
             exit 1
           fi
+          if [ "$V7A" -le 2148 ]; then
+            echo "::error title=Version codes::armeabi-v7a $V7A is not above the last build of the old app (2148)"
+            exit 1
+          fi
+          echo "version codes are in order and above the old app"
 
-      - name: Put the phone APK where it can be downloaded directly
-        run: cp build/app/outputs/flutter-apk/app-release.apk shravix.apk
-
-      - name: Hand back the APK
+      - name: Hand back the APKs
         uses: actions/upload-artifact@v4
         with:
-          name: voiceleaf-apk
+          name: shravix-apks
           path: |
-            shravix.apk
-            build/app/outputs/flutter-apk/*.apk
+            shravix-universal.apk
+            shravix-arm64-v8a.apk
+            shravix-armeabi-v7a.apk
 
-      - name: Publish the newest APK on the releases page
+      - name: Publish the newest APKs on the releases page
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest shravix.apk \
+          gh release create latest \
+            shravix-arm64-v8a.apk \
+            shravix-universal.apk \
+            shravix-armeabi-v7a.apk \
             --title "Shravix (newest build)" \
-            --notes "Built from ${{ github.sha }}. This build is signed with a new key, so the old app has to be uninstalled before it will install; uninstalling removes saved books, so export them as a ZIP first." \
+            --notes "Built from ${{ github.sha }}. Three files: shravix-arm64-v8a.apk for almost every phone made since about 2016, shravix-universal.apk if you are not sure, shravix-armeabi-v7a.apk for older 32-bit phones. This build is signed with a new key, so the old app has to be uninstalled before it will install; uninstalling removes saved books, so export them as a ZIP first." \
             --latest
