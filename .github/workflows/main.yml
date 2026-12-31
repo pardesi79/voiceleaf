@@ -9267,20 +9267,27 @@ jobs:
                       // step "Write the signing key from the repository secret"
                       // writes the key file and android/key.properties, so no
                       // secret ever reaches a commit.
-                      val keyProps = java.util.Properties()
+                      // key.properties is a plain "name=value" file, read here without
+                      // java.util.Properties: inside a Gradle Kotlin script the name
+                      // "java" resolves to the Java plugin's extension, so java.util
+                      // does not compile here.
+                      val props = HashMap<String, String>()
                       val keyFile = rootProject.file("key.properties")
                       if (keyFile.exists()) {
-                          val keyStream = keyFile.inputStream()
-                          try {
-                              keyProps.load(keyStream)
-                          } finally {
-                              keyStream.close()
+                          keyFile.forEachLine { raw ->
+                              val line = raw.trim()
+                              if (line.isNotEmpty() && !line.startsWith("#")) {
+                                  val at = line.indexOf('=')
+                                  if (at > 0) {
+                                      props[line.substring(0, at).trim()] = line.substring(at + 1).trim()
+                                  }
+                              }
                           }
                       }
-                      storeFile = file(keyProps.getProperty("storeFile", "shravix.jks"))
-                      storePassword = keyProps.getProperty("storePassword", "")
-                      keyAlias = keyProps.getProperty("keyAlias", "voiceleaf")
-                      keyPassword = keyProps.getProperty("keyPassword", "")
+                      storeFile = file(props["storeFile"] ?: "shravix.jks")
+                      storePassword = props["storePassword"] ?: ""
+                      keyAlias = props["keyAlias"] ?: "voiceleaf"
+                      keyPassword = props["keyPassword"] ?: ""
                   }
               }
               buildTypes {
