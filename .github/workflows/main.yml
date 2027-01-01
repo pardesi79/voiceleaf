@@ -289,10 +289,13 @@ jobs:
           /// Says what went wrong and keeps it, so it can be asked for again from the
           /// menu. A message that only flashes on the screen is no use to a blind
           /// reader: every failure is spoken and stored.
-          Future<void> reportProblem(String line) async {
+          Future<void> reportProblem(String line, {String? detail}) async {
+            final stored = (detail == null || detail.isEmpty) ? line : '$line ($detail)';
             try {
-              await AppPrefs.I.setStr('lastProblem', line);
+              await AppPrefs.I.setStr('lastProblem', stored);
             } catch (_) {}
+            // The short line is what is spoken; the detail is kept for the menu, where
+            // it can be asked for again without holding up the reader.
             await Voice.say(line);
           }
 
@@ -2692,7 +2695,8 @@ jobs:
               }
               if (problem != null && problem.isNotEmpty) {
                 await AppPrefs.I.remove('pending_file_error');
-                await reportProblem('Could not open that file. $problem');
+                await reportProblem('Could not open that file. It did not reach the app.',
+                    detail: problem);
                 return;
               }
               if (path == null || path.isEmpty) return;
@@ -9190,6 +9194,7 @@ jobs:
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.util.Log
           import com.ryanheise.audioservice.AudioServiceActivity
           import java.io.File
 
@@ -9205,6 +9210,8 @@ jobs:
            * lock-screen and notification controls share this app's Flutter engine.
            */
           class MainActivity : AudioServiceActivity() {
+
+              private val TAG = "ShravixIncoming"
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   handleIntent(intent)
@@ -9245,15 +9252,16 @@ jobs:
                       else -> null
                   }
                   if (uri == null) {
-                      saveProblem("the other app did not say which file to open")
+                      saveProblem("the other app did not say which file to open " +
+                          note(intent, null, 0L, null))
                       return
                   }
+                  var copied = 0L
                   try {
                       val name = fileName(uri)
                       val dir = File(cacheDir, "incoming")
                       dir.mkdirs()
                       val out = File(dir, name)
-                      var copied = 0L
                       // The read grant on this URI lasts only while the intent is being
                       // handled, so the copy happens here and now.
                       contentResolver.openInputStream(uri)?.use { input ->
@@ -9262,15 +9270,31 @@ jobs:
                           }
                       }
                       if (copied <= 0L) {
-                          saveProblem("the file was empty or could not be read")
+                          saveProblem("the file was empty or could not be read " +
+                              note(intent, uri, copied, out.absolutePath))
                           return
                       }
                       saveFile(out.absolutePath)
+                      // One line for the log, so a file that arrives but is not read can
+                      // be looked at afterwards instead of guessed at.
+                      Log.i(TAG, "took " + note(intent, uri, copied, out.absolutePath))
                   } catch (e: Exception) {
                       // A file that cannot be taken must never stop the app from opening,
                       // but it must not vanish either: the app says what happened.
-                      saveProblem(e.message ?: e.javaClass.simpleName)
+                      saveProblem((e.message ?: e.javaClass.simpleName) + " " +
+                          note(intent, uri, copied, null))
                   }
+              }
+
+              /** What arrived and what happened to it, for the log and for the reader. */
+              private fun note(intent: Intent?, uri: Uri?, copied: Long, saved: String?): String {
+                  val type = if (uri == null) "-" else try {
+                      contentResolver.getType(uri) ?: "-"
+                  } catch (e: Exception) {
+                      "-"
+                  }
+                  return "action=${intent?.action ?: "-"} scheme=${uri?.scheme ?: "-"} " +
+                      "type=$type copied=$copied saved=${saved ?: "-"}"
               }
 
               /** Hands the copied file to the app. */
