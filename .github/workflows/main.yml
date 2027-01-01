@@ -3647,6 +3647,11 @@ jobs:
             void _refreshText() {
               _text = markCodeBlocks(book.applySkips(book.pages[page]));
               _chapter = _findChapter();
+              // the page's own text changed, so the blocks cut from it are stale
+              _srBlockCache = null;
+              _srBlockPage = -1;
+              _srChapterCache = null;
+              _srChapterPage = -1;
             }
 
             static final RegExp _chapterRe = RegExp(
@@ -4528,30 +4533,179 @@ jobs:
                   onPressed: f,
                 );
 
-            /// The page on screen. With the screen reader mode on the whole page is one
-            /// accessibility node, so TalkBack's "read from top" reads it straight
-            /// through instead of stopping at every paragraph and asking for a swipe
-            /// between each one. The coloured highlight is left out in that mode: it
-            /// marks the word our own voice is on, and TalkBack does not follow it.
+            // The blocks and the chapter text are built once per page: the page is
+            // rebuilt for every word the voice reads, and cutting a chapter out again
+            // each time would cost more than the reading itself.
+            List<String>? _srBlockCache;
+            int _srBlockPage = -1;
+            String _srBlockUnit = '';
+            String? _srChapterCache;
+            int _srChapterPage = -1;
+
+            List<String> _srBlocksCached(String unit) {
+              if (_srBlockPage == page && _srBlockUnit == unit && _srBlockCache != null) {
+                return _srBlockCache!;
+              }
+              _srBlockPage = page;
+              _srBlockUnit = unit;
+              _srBlockCache = _srBlocks(unit);
+              return _srBlockCache!;
+            }
+
+            String _chapterBlockCached() {
+              if (_srChapterPage == page && _srChapterCache != null) {
+                return _srChapterCache!;
+              }
+              _srChapterPage = page;
+              _srChapterCache = _chapterText();
+              return _srChapterCache!;
+            }
+
+            /// The page cut into the blocks the screen reader is given, in order. The
+            /// pieces join back into the page exactly, so what is read is what is shown.
+            List<String> _srBlocks(String unit) {
+              switch (unit) {
+                case 'sentence':
+                  return [
+                    for (final m in RegExp(r'[^।.?!]+[।.?!]*').allMatches(text)) m[0]!
+                  ];
+                case 'line':
+                  return [
+                    for (final m in RegExp(r'[^\n]*\n?').allMatches(text))
+                      if (m[0]!.isNotEmpty) m[0]!
+                  ];
+                case 'heading':
+                  return _headingBlocks();
+                default:
+                  return _paragraphBlocks();
+              }
+            }
+
+            /// A blank line is what separates one paragraph from the next on a page.
+            List<String> _paragraphBlocks() {
+              final out = <String>[];
+              var start = 0;
+              for (final m in RegExp(r'\n[ \t]*\n').allMatches(text)) {
+                out.add(text.substring(start, m.end));
+                start = m.end;
+              }
+              out.add(text.substring(start));
+              return out.where((s) => s.isNotEmpty).toList();
+            }
+
+            /// A block runs from one heading-like line to the line before the next, so a
+            /// heading arrives together with the text it belongs to.
+            List<String> _headingBlocks() {
+              final out = <String>[];
+              var buf = <String>[];
+              for (final line in text.split('\n')) {
+                final s = line.trim();
+                final heading = s.isNotEmpty &&
+                    s.length <= 80 &&
+                    (_chapterRe.hasMatch(s) ||
+                        (s.length <= 60 && !RegExp(r'[।.?!:]$').hasMatch(s)));
+                if (heading && buf.isNotEmpty) {
+                  out.add(buf.join('\n'));
+                  buf = <String>[];
+                }
+                buf.add(line);
+              }
+              if (buf.isNotEmpty) out.add(buf.join('\n'));
+              return out.where((s) => s.trim().isNotEmpty).toList();
+            }
+
+            /// The whole chapter this page is in, as the one block the screen reader is
+            /// given when "chapter by chapter" is chosen.
+            String _chapterText() {
+              final range = _chapterRange();
+              if (range == null) return text.trim();
+              final parts = <String>[];
+              for (var p = range[0]; p <= range[1] && p < book.pages.length; p++) {
+                final s = book.applySkips(book.pages[p]).trim();
+                if (s.isNotEmpty) parts.add(s);
+              }
+              return parts.isEmpty ? text.trim() : parts.join('\n\n');
+            }
+
+            /// First and last page of the chapter this page is in. The book's own
+            /// contents win; without one, the chapter line on the page decides where the
+            /// chapter starts and the next chapter line where it ends.
+            List<int>? _chapterRange() {
+              final last = book.pages.length - 1;
+              int fit(int v) => v < 0 ? 0 : (v > last ? last : v);
+              if (book.chapters.isNotEmpty) {
+                var from = 0;
+                for (final c in book.chapters) {
+                  if (c.page <= page && c.page >= from) from = c.page;
+                }
+                var to = last;
+                for (final c in book.chapters) {
+                  if (c.page > from) {
+                    to = c.page - 1;
+                    break;
+                  }
+                }
+                return <int>[fit(from), fit(to)];
+              }
+              final here = _chapterIn(page);
+              if (here == null) return null;
+              var to = last;
+              for (var p = page + 1; p < book.pages.length && p <= page + 300; p++) {
+                final c = _chapterIn(p);
+                if (c != null && c != here) {
+                  to = p - 1;
+                  break;
+                }
+              }
+              return <int>[fit(page), fit(to)];
+            }
+
+            /// The page on screen. With the screen reader mode on the page is handed to
+            /// TalkBack as blocks, and the reader chooses the size of a block in
+            /// Preferences, so there is no fixed swipe-per-fragment. The coloured
+            /// highlight is left out in that mode: it marks the word our own voice is on,
+            /// and TalkBack does not follow it.
             Widget _readingBody(TextStyle style, int s, int e) {
               final top = Focus(
                 focusNode: _topFocus,
                 child: const SizedBox(width: double.infinity, height: 1),
               );
               if (srMode) {
+                // The screen reader is handed the page in blocks, and how big a block is
+                // is the reader's own choice in Preferences: a paragraph, a sentence, a
+                // line, a section under a heading, or the whole chapter. Paragraph is the
+                // default, because that is the block a reader stops at naturally.
+                if (AppPrefs.srUnit == 'chapter') {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      top,
+                      Semantics(
+                        container: true,
+                        label: _chapterBlockCached(),
+                        excludeSemantics: true,
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Text(text, style: style),
+                        ),
+                      ),
+                    ],
+                  );
+                }
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     top,
-                    Semantics(
-                      container: true,
-                      label: text.trim(),
-                      excludeSemantics: true,
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 12),
-                        child: Text(text, style: style),
-                      ),
-                    ),
+                    for (final b in _srBlocksCached(AppPrefs.srUnit))
+                      if (b.trim().isEmpty)
+                        Text(b, style: style)
+                      else
+                        Semantics(
+                          container: true,
+                          label: b.trim(),
+                          excludeSemantics: true,
+                          child: Text(b, style: style),
+                        ),
                   ],
                 );
               }
@@ -4752,6 +4906,25 @@ jobs:
 
             Future<void> load() async {
               p = await SharedPreferences.getInstance();
+            }
+
+            /// How much text the screen reader is handed at a time while reading.
+            ///
+            /// Paragraph is the default: it is the block a reader stops at naturally,
+            /// and a whole chapter can be many pages long, which TalkBack would read in
+            /// one unbroken run with no place to stop.
+            static const srUnits = <String, String>{
+              'paragraph': 'Paragraph by paragraph',
+              'sentence': 'Sentence by sentence',
+              'line': 'Line by line',
+              'heading': 'Heading by heading',
+              'chapter': 'Chapter by chapter',
+            };
+
+            /// The chosen block, with the default when nothing valid is stored.
+            static String get srUnit {
+              final v = I.str('srUnit');
+              return (v != null && srUnits.containsKey(v)) ? v : 'paragraph';
             }
 
             bool flag(String k) => p.getBool(k) ?? _defaults[k] ?? false;
@@ -5625,7 +5798,7 @@ jobs:
             static const _items = <List<String>>[
               ['dark', 'Dark Theme'],
               ['readAuto', 'Read Automatically'],
-              ['screenReaderText', 'Read the page as one block with the screen reader (TalkBack)'],
+              ['screenReaderText', 'Read with the screen reader (TalkBack) as well'],
               ['continueBg', 'Continue Audiobook Reading when switching app or screen turned off'],
               ['processingSound', 'Processing Sound'],
               ['completeSound', 'Process Complete Indicator Sound'],
@@ -5640,9 +5813,10 @@ jobs:
               final tts = FlutterTts();
               try {
                 await tts.setLanguage('en-US');
-                await tts.speak('Screen reader mode is on. The whole page is now one block, '
-                    'so TalkBack reads it from the top without stopping at every paragraph. '
-                    'The app reads aloud as well: press play and both work together.');
+                await tts.speak('Screen reader mode is on. TalkBack now reads the page in '
+                    'blocks, and the size of a block is chosen below: paragraph, sentence, '
+                    'line, heading or chapter. The app reads aloud as well, so press play '
+                    'and both work together.');
               } catch (_) {
                 // a phone with no voice at all still shows the switch as on
               }
@@ -5702,6 +5876,22 @@ jobs:
                             }
                           },
                         ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                        child: DropdownButtonFormField<String>(
+                          value: AppPrefs.srUnit,
+                          decoration: InputDecoration(
+                              labelText: tr('How much the screen reader reads at a time'),
+                              border: OutlineInputBorder()),
+                          items: [
+                            for (final e in AppPrefs.srUnits.entries)
+                              DropdownMenuItem(value: e.key, child: Tx(e.value)),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) AppPrefs.I.setStr('srUnit', v);
+                          },
+                        ),
+                      ),
                       Padding(
                         padding: const EdgeInsets.all(16),
                         child: DropdownButtonFormField<String>(
