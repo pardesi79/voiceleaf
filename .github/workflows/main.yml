@@ -3556,7 +3556,6 @@ jobs:
             final FocusNode _topFocus = FocusNode(debugLabel: 'top-of-page');
             /// The page cut into paragraphs, and the chapter line if one is on it, both
             /// worked out once per page instead of on every rebuild.
-            List<List<int>> _paras = <List<int>>[];
             String? _chapter;
             /// The total page count is said once, when the book opens. Repeating "of 324"
             /// on every turn is noise, so later turns say the page number alone.
@@ -3614,7 +3613,6 @@ jobs:
               };
               _reportPlayback();
               AppPrefs.I.addListener(_onPrefsChanged);
-              if (srMode) _silenceForScreenReader();
             }
 
             @override
@@ -3648,34 +3646,7 @@ jobs:
             // reads it line by line instead of running the lines together.
             void _refreshText() {
               _text = markCodeBlocks(book.applySkips(book.pages[page]));
-              _paras = _cutParagraphs();
               _chapter = _findChapter();
-            }
-
-            /// The page as [start, end] pairs into [text], one per paragraph. TalkBack
-            /// gets one node per paragraph, so a paragraph can be stopped at and a word
-            /// heard wrongly costs that paragraph, not the whole page.
-            List<List<int>> _cutParagraphs() {
-              final out = <List<int>>[];
-              var start = 0;
-              for (final m in RegExp(r'\n[ \t]*\n').allMatches(_text)) {
-                if (m.start > start) out.add(<int>[start, m.start]);
-                start = m.end;
-              }
-              if (start < _text.length) out.add(<int>[start, _text.length]);
-              if (out.length <= 1) {
-                // a page with no blank line in it: one line each, so there is still
-                // something to stop at
-                out.clear();
-                var at = 0;
-                for (final line in _text.split('\n')) {
-                  if (line.trim().isNotEmpty) out.add(<int>[at, at + line.length]);
-                  at += line.length + 1;
-                }
-              }
-              return out
-                  .where((r) => _text.substring(r[0], r[1]).trim().isNotEmpty)
-                  .toList();
             }
 
             static final RegExp _chapterRe = RegExp(
@@ -3701,18 +3672,6 @@ jobs:
                 if (back != null) return back;
               }
               return null;
-            }
-
-            /// A short line with no sentence end, or a chapter line, is a heading:
-            /// TalkBack's Headings control needs something to jump between.
-            bool _looksHeading(String raw, int index) {
-              final t = raw.trim();
-              if (t.isEmpty || t.length > 60) return false;
-              if (_chapterRe.hasMatch(t)) return true;
-              if (index == 0 && t.length <= 40 && !RegExp(r'[।.?!:]$').hasMatch(t)) {
-                return true;
-              }
-              return false;
             }
 
             /// What is said when the page turns: where the reader is, the chapter if it
@@ -3817,26 +3776,12 @@ jobs:
               if (widget.autoStart && prefs.flag('readAuto') && mounted) _play(cur);
             }
 
-            /// Screen-reader mode was switched on or off while the player was open.
+            /// Screen-reader mode was switched on or off while the player was open. The
+            /// reading carries on either way; only how the page is handed to TalkBack
+            /// changes.
             void _onPrefsChanged() {
               if (!mounted) return;
-              if (srMode && playing) {
-                _silenceForScreenReader();
-              }
               setState(() {});
-            }
-
-            /// TalkBack is going to read the page, so our own voice stops and stays
-            /// stopped. Two voices reading the same page is the fight this mode exists
-            /// to prevent.
-            void _silenceForScreenReader() {
-              playing = false;
-              _pausedByUser = true;
-              try {
-                tts.stop();
-              } catch (_) {}
-              _reportPlayback();
-              _save();
             }
 
             void _onDone() {
@@ -3869,11 +3814,11 @@ jobs:
             }
 
             Future<void> _play([int? from]) async {
-              if (srMode) {
-                toast(context,
-                    'Screen reader mode is on, so the app stays silent. Turn it off in Preferences to hear the app read.');
-                return;
-              }
+              // The screen reader mode used to stop the app's own reading, on the theory
+              // that two voices reading the same page fight each other. It does not: a
+              // reader who wants TalkBack to read the page still wants to press play and
+              // hear it, and the mode is now only about how the page is handed to
+              // TalkBack, not about whether the app may speak.
               var start = from ?? cur;
               if (start >= text.length) start = 0;
               base = start;
@@ -4001,11 +3946,10 @@ jobs:
               }
             }
 
-            /// Says where the reader is: "Page 42 of 324".
+            /// Says where the reader is: "Page 42 of 324". Said in both modes: with the
+            /// screen reader on, TalkBack does not call out a page turn by itself, so
+            /// without this the reader would lose his place.
             Future<void> _announcePosition() async {
-              // In screen reader mode TalkBack announces the page, and two voices
-              // reading the same page is the fight this mode exists to prevent.
-              if (srMode) return;
               try {
                 await tts.setSpeechRate(rate);
                 await tts.setPitch(pitch);
@@ -4584,9 +4528,11 @@ jobs:
                   onPressed: f,
                 );
 
-            /// The page on screen. With the screen reader mode on this is one node per
-            /// paragraph and the coloured highlight is left out: the highlight marks the
-            /// word our own voice is on, and in this mode there is no such word.
+            /// The page on screen. With the screen reader mode on the whole page is one
+            /// accessibility node, so TalkBack's "read from top" reads it straight
+            /// through instead of stopping at every paragraph and asking for a swipe
+            /// between each one. The coloured highlight is left out in that mode: it
+            /// marks the word our own voice is on, and TalkBack does not follow it.
             Widget _readingBody(TextStyle style, int s, int e) {
               final top = Focus(
                 focusNode: _topFocus,
@@ -4597,21 +4543,15 @@ jobs:
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     top,
-                    for (var i = 0; i < _paras.length; i++)
-                      Semantics(
-                        container: true,
-                        header: _looksHeading(
-                            text.substring(_paras[i][0], _paras[i][1]), i),
-                        label: text
-                            .substring(_paras[i][0], _paras[i][1])
-                            .replaceAll('\n', ' '),
-                        excludeSemantics: true,
-                        child: Padding(
-                          padding: const EdgeInsets.only(bottom: 12),
-                          child: Text(text.substring(_paras[i][0], _paras[i][1]),
-                              style: style),
-                        ),
+                    Semantics(
+                      container: true,
+                      label: text.trim(),
+                      excludeSemantics: true,
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: Text(text, style: style),
                       ),
+                    ),
                   ],
                 );
               }
@@ -5550,8 +5490,9 @@ jobs:
             'Above the book, the gear is for voice, speed, pitch, letter size and '
                 'language. The wrench is for share, download, notes, bookmarks, search '
                 'and translate.',
-            'In Preferences, turn on Read with the screen reader. Then the app stays '
-                'quiet and only TalkBack speaks, so you hear one voice and not two.',
+            'In Preferences, turn on the screen reader switch. Then the whole page is '
+                'one block, so TalkBack reads it from the top without stopping at every '
+                'paragraph. The app still reads aloud too: press play and both work.',
             'That is all. Tap Close and make your first book. For help later, open the '
                 'menu and tap How to use app.',
           ];
@@ -5684,7 +5625,7 @@ jobs:
             static const _items = <List<String>>[
               ['dark', 'Dark Theme'],
               ['readAuto', 'Read Automatically'],
-              ['screenReaderText', 'Access audiobook current page text with Screen reader'],
+              ['screenReaderText', 'Read the page as one block with the screen reader (TalkBack)'],
               ['continueBg', 'Continue Audiobook Reading when switching app or screen turned off'],
               ['processingSound', 'Processing Sound'],
               ['completeSound', 'Process Complete Indicator Sound'],
@@ -5693,18 +5634,17 @@ jobs:
               ['pageAnnounce', 'Announce the page position'],
             ];
 
-            /// Turning the screen reader mode on is explained out loud once, in Hindi:
-            /// from now on the app keeps quiet and only TalkBack speaks, and the reader
-            /// has to know why the voice changed.
+            /// Turning the screen reader mode on is explained out loud once: what it
+            /// changes is how the page is handed to TalkBack, not whether the app reads.
             Future<void> _explainScreenReader() async {
               final tts = FlutterTts();
               try {
                 await tts.setLanguage('en-US');
-                await tts.speak('Screen reader mode is on. The app will stay quiet now and '
-                    'only TalkBack will speak. To move through a book, swipe on the screen '
-                    'with one finger, or use the buttons at the bottom.');
+                await tts.speak('Screen reader mode is on. The whole page is now one block, '
+                    'so TalkBack reads it from the top without stopping at every paragraph. '
+                    'The app reads aloud as well: press play and both work together.');
               } catch (_) {
-                // a phone with no Hindi voice still shows the switch as on
+                // a phone with no voice at all still shows the switch as on
               }
             }
 
