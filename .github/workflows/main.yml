@@ -1397,7 +1397,28 @@ jobs:
                 }
               }
               if (chunks.isEmpty) return t.text;
-              return orderChunks(chunks).map((c) => c.text).join('\n');
+              // The page is laid out before it is read: lines come in reading order, and
+              // a page number or a running head at the very top or bottom is left out, so
+              // the voice does not start every page with "42".
+              final height = chunks.map((c) => c.bottom).reduce(math.max);
+              final kept = chunks.where((c) => !_pageFurniture(c, height)).toList();
+              if (kept.isEmpty) return t.text;
+              return orderChunks(kept).map((c) => c.text).join('\n');
+            }
+
+            /// A bare number, a roman numeral or "Page 12" sitting in the top or bottom
+            /// eighth of the page is furniture, not text.
+            static bool _pageFurniture(TextChunk c, double height) {
+              final s = c.text.trim();
+              if (s.isEmpty || s.length > 60) return false;
+              final nearTop = c.top < height * 0.08;
+              final nearBottom = c.bottom > height * 0.92;
+              if (!nearTop && !nearBottom) return false;
+              return RegExp(r'^[0-9]{1,4}$'
+                      r'|^[ivxlcdmIVXLCDM]{1,7}$'
+                      r'|^(page|Page|PAGE|\u092a\u0943\u0937\u094d\u0920)\s*[0-9]{1,4}$'
+                      r'|^[0-9]{1,4}\s*/\s*[0-9]{1,4}$')
+                  .hasMatch(s);
             }
 
             static int _letters(String t) {
@@ -2679,6 +2700,7 @@ jobs:
           import 'dart:async';
 
           import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
           import 'package:flutter_tts/flutter_tts.dart';
           import 'app_prefs.dart';
           import 'create_flow.dart';
@@ -2894,8 +2916,54 @@ jobs:
               );
             }
 
+            /// Leaving the app is a decision, not an accident: a blind reader can hit
+            /// the back gesture while looking for something else, and an app that closes
+            /// takes the book with it.
+            Future<bool> _askLeave() async {
+              // With the screen reader on, TalkBack reads the dialog itself; without it,
+              // the app's own voice asks the question.
+              await Voice.say('Do you want to leave this application?');
+              if (!mounted) return false;
+              final leave = await showDialog<bool>(
+                context: context,
+                barrierDismissible: false,
+                builder: (ctx) => AlertDialog(
+                  title: const Tx('Leave Shravix?'),
+                  content: const Tx('Do you want to leave this application?'),
+                  actions: [
+                    // "No" comes first and takes the focus, so a stray double tap on the
+                    // same spot cannot close the app.
+                    TextButton(
+                      autofocus: true,
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Tx('No', style: TextStyle(fontSize: 18)),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, true),
+                      child: const Tx('Yes', style: TextStyle(fontSize: 18)),
+                    ),
+                  ],
+                ),
+              );
+              return leave == true;
+            }
+
+            /// The back gesture on the library asks before it closes the app.
+            Future<void> _onPop(bool didPop, Object? result) async {
+              if (didPop) return;
+              if (await _askLeave()) await SystemNavigator.pop();
+            }
+
             @override
             Widget build(BuildContext context) {
+              return PopScope(
+                canPop: false,
+                onPopInvokedWithResult: _onPop,
+                child: _buildHome(context),
+              );
+            }
+
+            Widget _buildHome(BuildContext context) {
               final shown = books
                   .where((b) => b.title.toLowerCase().contains(query.toLowerCase()))
                   .toList();
