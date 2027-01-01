@@ -3541,6 +3541,15 @@ jobs:
           import 'ui_text.dart';
           import 'l10n.dart';
 
+          /// One block of a page: where it starts and ends in the page's text, and the id
+          /// the reading place is remembered as.
+          class PageBlock {
+            final String id;
+            final int start;
+            final int end;
+            const PageBlock(this.id, this.start, this.end);
+          }
+
           class PlayerPage extends StatefulWidget {
             final Book book;
             final bool autoStart;
@@ -3584,7 +3593,8 @@ jobs:
             String get text => _text;
             AppPrefs get prefs => AppPrefs.I;
 
-            /// When this is on, TalkBack does the reading and the app must be silent.
+            /// When this is on the page is handed to TalkBack in blocks; the app's own
+            /// reading works either way.
             bool get srMode => prefs.flag('screenReaderText');
             double get font => 12 + 48 * fontPct / 100;
 
@@ -3594,7 +3604,7 @@ jobs:
               WidgetsBinding.instance.addObserver(this);
               page = book.page.clamp(0, book.pages.length - 1).toInt();
               _refreshText();
-              cur = book.offset.clamp(0, _text.length).toInt();
+              cur = _startFrom(book);
               curEnd = cur;
               _initTts();
               // The lock screen, the notification and the headset buttons are answered
@@ -3652,6 +3662,8 @@ jobs:
               _srBlockPage = -1;
               _srChapterCache = null;
               _srChapterPage = -1;
+              _blockCache = null;
+              _blockPage = -1;
             }
 
             static final RegExp _chapterRe = RegExp(
@@ -3735,6 +3747,16 @@ jobs:
 
             void _save() {
               if (_gone) return; // he removed this book: never write it back
+              _savePlace();
+            }
+
+            /// Writes the place twice over: the plain character offset that every book
+            /// has always carried, and the block id plus the sentence inside it, which
+            /// still points at the same words when a page is re-made.
+            void _savePlace() {
+              final b = _curBlock;
+              book.blockId = b?.id;
+              book.sentenceInBlock = _sentenceIndexAt(cur);
               book.page = page;
               book.offset = cur;
               Storage.save(book);
@@ -4000,6 +4022,93 @@ jobs:
               } catch (_) {}
             }
 
+            // ---- blocks: what the place is remembered against ----
+
+            /// A paragraph-sized block of the page, with the id the place is saved as.
+            List<PageBlock>? _blockCache;
+            int _blockPage = -1;
+
+            /// The page cut into blocks, one per paragraph. The id is built from the
+            /// page, the block's position and the first letters of its text, so a small
+            /// edit to the page does not move the place somewhere else.
+            List<PageBlock> _blocks() {
+              if (_blockPage == page && _blockCache != null) return _blockCache!;
+              final out = <PageBlock>[];
+              var start = 0;
+              var i = 0;
+              for (final m in RegExp(r'\n[ \t]*\n').allMatches(text)) {
+                out.add(PageBlock(_blockId(i++, start), start, m.end));
+                start = m.end;
+              }
+              out.add(PageBlock(_blockId(i, start), start, text.length));
+              _blockPage = page;
+              _blockCache = out;
+              return out;
+            }
+
+            String _blockId(int index, int start) {
+              final end = start + 24 > text.length ? text.length : start + 24;
+              var h = 7;
+              for (final c in text.substring(start, end).codeUnits) {
+                h = (h * 31 + c) & 0x7fffffff;
+              }
+              return 'p$page:b$index:h${h.toRadixString(16)}';
+            }
+
+            /// The block the reading is in.
+            PageBlock? get _curBlock {
+              final all = _blocks();
+              if (all.isEmpty) return null;
+              for (final b in all) {
+                if (cur >= b.start && cur <= b.end) return b;
+              }
+              return all.last;
+            }
+
+            /// Where the sentence that holds [offset] begins.
+            int _sentenceStartAt(int offset) {
+              final b = _curBlock;
+              if (b == null) return offset;
+              final to = offset.clamp(b.start, b.end).toInt();
+              var at = b.start;
+              for (final m in _sentenceRe.allMatches(text.substring(b.start, to))) {
+                at = b.start + m.end;
+              }
+              return at;
+            }
+
+            /// Which sentence of its block [offset] is in, counted from zero.
+            int _sentenceIndexAt(int offset) {
+              final b = _curBlock;
+              if (b == null) return 0;
+              final to = offset.clamp(b.start, b.end).toInt();
+              return _sentenceRe.allMatches(text.substring(b.start, to)).length;
+            }
+
+            static final RegExp _sentenceRe = RegExp(r'[.!?।]\s+|\n');
+
+            /// Where a book opens: the saved block and sentence when that block still
+            /// exists on the page, and the plain offset when it does not (an older book,
+            /// or a page whose text was made again).
+            int _startFrom(Book b) {
+              final saved = b.blockId;
+              if (saved != null && saved.isNotEmpty) {
+                for (final blk in _blocks()) {
+                  if (blk.id != saved) continue;
+                  final want = b.sentenceInBlock ?? 0;
+                  var at = blk.start;
+                  var n = 0;
+                  for (final m in _sentenceRe.allMatches(text.substring(blk.start, blk.end))) {
+                    if (n >= want) break;
+                    at = blk.start + m.end;
+                    n++;
+                  }
+                  return at;
+                }
+              }
+              return b.offset.clamp(0, _text.length).toInt();
+            }
+
             // ---- navigation by word / sentence / paragraph / page ----
 
             RegExp get _unitRe {
@@ -4046,6 +4155,18 @@ jobs:
               }
             }
 
+            /// Says the sentence the reader is on again, from its beginning.
+            void _repeatSentence() {
+              _jump(_sentenceStartAt(cur));
+            }
+
+            /// Starts reading from exactly where the reader is now, and keeps that spot
+            /// as the place the book will open at.
+            void _readFromHere() {
+              _savePlace();
+              _jump(cur);
+            }
+
             void _replay() {
               if (navMode == 'page') {
                 _jump(0);
@@ -4086,6 +4207,8 @@ jobs:
 
             void _gearMenu() {
               showMenuSheet(context, [
+                MenuEntry(Icons.replay, 'Repeat This Sentence', _repeatSentence),
+                MenuEntry(Icons.play_arrow, 'Read From Here', _readFromHere),
                 MenuEntry(Icons.chrome_reader_mode, 'Change Reading Navigation mode', _pickNavMode),
                 MenuEntry(Icons.language, 'Set Audiobook Language', _pickLanguage),
                 MenuEntry(Icons.record_voice_over, 'TTS and Voice Settings', _ttsSettings),
@@ -5257,6 +5380,12 @@ jobs:
             /// the book's language, which is what every book used before this.
             String ttsVoice;
             String ttsLocale;
+            /// Where the reading stopped, as a block of the page plus the sentence inside
+            /// it. [offset] alone breaks when a page's text is re-made; this id survives a
+            /// small edit, and both are kept so a book saved by an older build still
+            /// opens exactly where it was left. Null means "use offset".
+            String? blockId;
+            int? sentenceInBlock;
             final DateTime created;
 
             Book({
@@ -5274,6 +5403,8 @@ jobs:
               List<Chapter>? chapters,
               this.ttsVoice = '',
               this.ttsLocale = '',
+              this.blockId,
+              this.sentenceInBlock,
               DateTime? created,
             })  : chapters = chapters ?? [],
                   bookmarks = bookmarks ?? [],
@@ -5309,6 +5440,8 @@ jobs:
                   'chapters': chapters.map((c) => c.toJson()).toList(),
                   'ttsVoice': ttsVoice,
                   'ttsLocale': ttsLocale,
+                  if (blockId != null) 'blockId': blockId,
+                  if (sentenceInBlock != null) 'sentenceInBlock': sentenceInBlock,
                   'created': created.toIso8601String(),
                 };
 
@@ -5329,6 +5462,8 @@ jobs:
                   chapters: ((j['chapters'] as List?) ?? [])
                       .map((e) => Chapter.fromJson(Map<String, dynamic>.from(e)))
                       .toList(),
+                  blockId: j['blockId'] as String?,
+                  sentenceInBlock: j['sentenceInBlock'] as int?,
                   ttsVoice: (j['ttsVoice'] as String?) ?? '',
                   ttsLocale: (j['ttsLocale'] as String?) ?? '',
                   created: DateTime.tryParse((j['created'] as String?) ?? ''),
