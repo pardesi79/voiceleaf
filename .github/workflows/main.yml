@@ -229,6 +229,7 @@ jobs:
           VOICELEAF_LIB_AUDIO_EXPORT_DART
 
           cat > lib/create_flow.dart <<'VOICELEAF_LIB_CREATE_FLOW_DART'
+          import 'dart:async';
           import 'dart:io';
 
           import 'package:file_picker/file_picker.dart';
@@ -570,10 +571,113 @@ jobs:
           String _pageNote(int done, int total, int chars, int kind) {
             final as = Extractors.lastScript.isEmpty ? '' : '${Extractors.lastScript}, ';
             if (kind == 2) return 'Page $done of $total, could not be read';
-            if (kind == 1) return 'Page $done of $total, scanned, $as$chars characters';
+            if (kind == 1) {
+              return 'Page $done of $total, read from its image, so it can be less '
+                  'accurate, $as$chars characters';
+            }
             if (chars < 0) return 'Page $done of $total, reading';
             if (chars == 0) return 'Page $done of $total, no text found';
             return 'Page $done of $total, $as$chars characters';
+          }
+
+          /// Reads a PDF so that the book opens at once.
+          ///
+          /// The first pages are read first, and the player opens the moment the first
+          /// batch of them is ready; the rest of the book is read behind it, a page at a
+          /// time, and the reading carries on by itself as each page arrives. The book
+          /// reaches the shelf only when every page is in: a book killed half way
+          /// through leaves nothing half-written behind, and that is worse than a book
+          /// that arrived late.
+          ///
+          /// [range] is what Choose Pages answered: the first page, the last page, and 1
+          /// when the page number is to be read out.
+          Future<Book?> _readPdfLive(BuildContext context,
+              {required String path,
+              required String title,
+              required List<int> range,
+              required String ocr}) async {
+            final total = range[1] - range[0] + 1;
+            final book = Book(
+              id: DateTime.now().millisecondsSinceEpoch.toString(),
+              title: title,
+              pages: List<String>.filled(total, ''),
+              pageSource: List<String>.filled(total, ''),
+              sourcePath: path,
+              sourceFirstPage: range[0],
+            );
+            final live = LiveBook(book, total)..register();
+            final firstBatch = Completer<void>();
+            // Two pages would open the player a moment sooner and five would make the
+            // first wait longer; three is what InstaReader and the like use, and it is
+            // what the reading speed of this engine allows.
+            final batch = total < 3 ? total : 3;
+            StatusFn? status;
+
+            void fill(int i, String text, int kind) {
+              // Asking for the status line is also how a cancelled screen stops the
+              // reading: that call throws, and the page loop ends with it.
+              try {
+                status?.call(_pageNote(i + 1, total, text.length, kind), speak: false);
+              } catch (e) {
+                live.cancelled = true;
+                rethrow;
+              }
+              if (live.cancelled) throw 'cancelled';
+              book.pages[i] = text;
+              book.pageSource[i] = kind == 1 ? 'picture' : (kind == 2 ? 'unread' : '');
+              live.ready.value = i + 1;
+              if (!firstBatch.isCompleted && i + 1 >= batch) firstBatch.complete();
+            }
+
+            // The whole book is read even after the screen is gone: the reading needs the
+            // pages that come next.
+            final job = () async {
+              try {
+                await Extractors.pdfStream(path, ocr, range[0], range[1],
+                    pageNumbers: range[2] == 1, onPage: fill);
+                if (Extractors.lastOcrProblem.isNotEmpty) {
+                  await reportProblem(Extractors.lastOcrProblem);
+                  Extractors.lastOcrProblem = '';
+                }
+                live.finish();
+                await Storage.save(book);
+                if (AppPrefs.I.flag('completeSound')) Sounds.play('complete');
+              } catch (e) {
+                if (!live.cancelled) {
+                  live.problem = '$e'.contains('No text was found')
+                      ? 'No readable text was found in that PDF.'
+                      : 'That PDF could not be read. $e';
+                  live.trouble.value = live.problem;
+                  await reportProblem(live.problem);
+                }
+              } finally {
+                if (!firstBatch.isCompleted) firstBatch.complete();
+              }
+            };
+            unawaited(job());
+
+            final out = await Navigator.push<_Outcome>(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => ProcessingPage(job: (st) async {
+                          status = st;
+                          st('Reading the first pages...', speak: true);
+                          await firstBatch.future;
+                          return Extracted(title, const <String>[]);
+                        })));
+            status = null;
+            if (!context.mounted) return null;
+            if (out == null || out.error != null || live.cancelled) {
+              // The screen was closed or cancelled: the book is not wanted, and the
+              // reading stops at the next page.
+              live.cancelled = true;
+              return null;
+            }
+            if (live.ready.value == 0) {
+              if (live.problem.isNotEmpty) await reportProblem(live.problem);
+              return null;
+            }
+            return book;
           }
 
           /// Runs one of: upload | camera | web | text. Returns the new book or null.
@@ -636,19 +740,8 @@ jobs:
               final range = await Navigator.push<List<int>>(context,
                   MaterialPageRoute(builder: (_) => ChoosePagesPage(total: count)));
               if (range == null || !context.mounted) return null;
-              return process((st) async {
-                final kinds = <int>[];
-                final pages = await Extractors.pdf(path, ocr, range[0], range[1],
-                    (d, t, c, k) => st(_pageNote(d, t, c, k), speak: true),
-                    pageNumbers: range[2] == 1, kindsOut: kinds);
-                // A phone that cannot read pictures at all must say so: a book that
-                // quietly comes back half empty is worse than a book that is late.
-                if (Extractors.lastOcrProblem.isNotEmpty) {
-                  await reportProblem(Extractors.lastOcrProblem);
-                  Extractors.lastOcrProblem = '';
-                }
-                return Extracted(title, pages, kinds: kinds);
-              });
+              return _readPdfLive(context,
+                  path: path, title: title, range: range, ocr: ocr);
             }
             if (_imageExt.contains(ext)) {
               return process((st) async {
@@ -858,17 +951,8 @@ jobs:
                     final range = await Navigator.push<List<int>>(context,
                         MaterialPageRoute(builder: (_) => ChoosePagesPage(total: count)));
                     if (range == null || !context.mounted) return null;
-                    return process(_baseName(first), (st) async {
-                      final kinds = <int>[];
-                      final pages = await Extractors.pdf(first, ocr, range[0], range[1],
-                          (d, t, c, k) => st(_pageNote(d, t, c, k), speak: true),
-                          pageNumbers: range[2] == 1, kindsOut: kinds);
-                      if (Extractors.lastOcrProblem.isNotEmpty) {
-                        await reportProblem(Extractors.lastOcrProblem);
-                        Extractors.lastOcrProblem = '';
-                      }
-                      return Extracted(_baseName(first), pages, kinds: kinds);
-                    });
+                    return _readPdfLive(context,
+                        path: first, title: _baseName(first), range: range, ocr: ocr);
                   case 'docx':
                     return process(_baseName(first), (st) async {
                       st('Reading document...');
@@ -1176,6 +1260,7 @@ jobs:
           cat > lib/extractors.dart <<'VOICELEAF_LIB_EXTRACTORS_DART'
           import 'legacy_fonts.dart';
           import 'app_prefs.dart';
+          import 'tesseract.dart';
           import 'dart:async';
           import 'dart:convert';
           import 'dart:io';
@@ -1465,7 +1550,20 @@ jobs:
 
             /// Puts right the words this reader is known to get wrong. The list was
             /// built by measuring a real Hindi assignment against its own text.
-            static String cleanHindiWords(String input) {
+            static String cleanHindiWords(String input) =>
+                _cleanHindi(input, rejoinSplits: true);
+
+            /// The same repairs, for a reading that came from Tesseract.
+            ///
+            /// Its word breaks are right - measured on a clean Hindi page, Tesseract
+            /// joined "संस्कृत" and "कुछ" that the file itself had split - so the word
+            /// list join that ML Kit needs is left out. That join exists to put back a
+            /// word ML Kit broke, and on a reading that is already right it could only
+            /// do harm.
+            static String cleanTesseract(String input) =>
+                _cleanHindi(input, rejoinSplits: false);
+
+            static String _cleanHindi(String input, {required bool rejoinSplits}) {
               var t = input;
               // Three repairs measured on a real NCERT chapter. Each raised the score
               // on its own, so each earns its place.
@@ -1547,9 +1645,11 @@ jobs:
                 'स्टअर्ट': 'स्टुअर्ट',
               };
               fix.forEach((bad, good) => t = t.replaceAll(bad, good));
-              // A PDF built from Type 3 glyphs reaches us with spaces inside words
-              // ("फि र", "फा इल"). Put back the ones we can prove.
-              t = rejoinSplitWords(t, hindiWords);
+              if (rejoinSplits) {
+                // A PDF built from Type 3 glyphs reaches us with spaces inside words
+                // ("फि र", "फा इल"). Put back the ones we can prove.
+                t = rejoinSplitWords(t, hindiWords);
+              }
               return t;
             }
 
@@ -1632,6 +1732,12 @@ jobs:
 
               if (mode != 'auto') {
                 lastScript = scriptName(mode);
+                // A page pinned to Devanagari goes to Tesseract first: it is the reader
+                // that keeps the vowel signs in place, and ML Kit is only the stand-by.
+                if (mode == 'devanagari') {
+                  final t = await _tessPage(f, better: false);
+                  if (t != null) return t;
+                }
                 return run(mode);
               }
 
@@ -1641,7 +1747,40 @@ jobs:
               var best = '';
               var bestScript = '';
               var bestScore = 0;
-              for (final m in const ['latin', 'devanagari', 'chinese', 'japanese', 'korean']) {
+
+              // Latin first: it is the cheapest pass and most pages are Latin.
+              final latin = await run('latin');
+              final latinOwn = scriptLetters(latin, 'latin');
+              best = latin;
+              bestScript = 'latin';
+              bestScore = latinOwn * 4 + _letters(latin);
+              if (latinOwn >= 40) {
+                lastScript = scriptName('latin');
+                return latin;
+              }
+
+              // Devanagari: ML Kit decides that the page is Devanagari and Tesseract
+              // reads it, because ML Kit drops and moves Hindi vowel signs and a word
+              // with a moved matra is a different word. ML Kit's own reading stands
+              // behind Tesseract's, so a phone where the engine cannot run reads the
+              // page exactly as it did before.
+              final dev = await run('devanagari');
+              final devOwn = scriptLetters(dev, 'devanagari');
+              final devScore = devOwn * 4 + _letters(dev);
+              if (devScore > bestScore) {
+                best = dev;
+                bestScript = 'devanagari';
+                bestScore = devScore;
+              }
+              if (devOwn >= 40) {
+                lastScript = scriptName('devanagari');
+                final t = await _tessPage(f, better: false);
+                if (t != null && scriptLetters(t, 'devanagari') >= 40) return t;
+                return dev;
+              }
+
+              // The other scripts ML Kit knows, in the order of how likely each is.
+              for (final m in const ['chinese', 'japanese', 'korean']) {
                 final t = await run(m);
                 final own = scriptLetters(t, m);
                 final score = own * 4 + _letters(t);
@@ -1653,8 +1792,35 @@ jobs:
                 // Convincing enough to stop: real text in the script this reader is for.
                 if (own >= 40) break;
               }
+              if (bestScore < 160) {
+                // Nothing read this page convincingly. A Devanagari page whose marks are
+                // broken so badly that ML Kit could not find forty letters of it is still
+                // a Devanagari page, and Tesseract may well read it.
+                final t = await _tessPage(f, better: false);
+                if (t != null && scriptLetters(t, 'devanagari') >= 40) {
+                  lastScript = scriptName('devanagari');
+                  return t;
+                }
+              }
               lastScript = scriptName(bestScript);
               return best;
+            }
+
+            /// The engine's own confidence in the last page it read, 0 to 100. -1 when
+            /// the last page was not read by Tesseract.
+            static int lastTessConfidence = -1;
+
+            /// Reads one picture of a page with Tesseract.
+            ///
+            /// Nothing is thrown when the engine cannot run on this phone: the answer is
+            /// null and the caller falls back to ML Kit, so a phone without the engine is
+            /// never worse off than it was before it existed.
+            static Future<String?> _tessPage(File f, {required bool better}) async {
+              final r = await Tesseract.read(f.path, better: better);
+              if (r == null) return null;
+              lastTessConfidence = r.confidence;
+              final t = cleanTesseract(r.text).trim();
+              return t.isEmpty ? null : t;
             }
 
             /// The name of a recogniser, as it is said to the reader.
@@ -1964,18 +2130,6 @@ jobs:
             }
 
             /// Puts the letters from the file together with the words from the reading.
-            static Future<List<String>> _weavePages(
-                String path, int from, int to, List<String> read) async {
-              final letters = await _fileLetters(path, from, to);
-              if (letters.isEmpty || letters.length < read.length) return read;
-              final out = <String>[];
-              for (var i = 0; i < read.length && i < letters.length; i++) {
-                final woven = _weave(letters[i], read[i]);
-                out.add(woven.trim().isEmpty ? read[i] : woven);
-              }
-              return out.length == read.length ? out : read;
-            }
-
             /// Does this read like text, or is it a few stray characters of junk? Real
             /// words are counted, not length: three words or more is text, and one or two
             /// words count when they are nearly all there is.
@@ -2052,18 +2206,24 @@ jobs:
             /// hears about it instead of finding a silent gap.
             static const String pageUnread = 'Nothing could be read on this page.';
 
-            /// PDF pages [from]..[to] (1-based). Every page is answered on its own:
-            /// the words inside a digital PDF are exact, so a page whose own text is
-            /// good is taken from the file; a page with no text of its own (a scan) is
-            /// drawn and read from its picture in its own place; and a page that gives
-            /// nothing at all still keeps its place, with a spoken note saying so.
+            /// PDF pages [from]..[to] (1-based), read in order, a page at a time.
             ///
-            /// [kind] in [onProgress] is 0 for a page read from the file's text, 1 for
-            /// a page read from its picture, and 2 for a page nothing could be read
-            /// from. [chars] is -1 while a page is being read.
-            static Future<List<String>> pdf(String path, String mode, int from, int to,
-                void Function(int done, int total, int chars, int kind) onProgress,
-                {bool pageNumbers = false, List<int>? kindsOut}) async {
+            /// Every page is answered on its own: the words inside a digital PDF are
+            /// exact, so a page whose own text is good is taken from the file; a page
+            /// with no text of its own (a scan) is drawn and read from its picture in its
+            /// own place; and a page that gives nothing at all still keeps its place,
+            /// with a note saying so.
+            ///
+            /// [onPage] is called the moment a page is finished, so the first pages can
+            /// be read to him while the rest of the book is still being worked on. Its
+            /// index is 0-based inside the range, and its kind is 0 for a page taken from
+            /// the file's own text, 1 for a page read from its picture and 2 for a page
+            /// nothing could be read from.
+            static Future<void> pdfStream(String path, String mode, int from, int to,
+                {required void Function(int index, String text, int kind) onPage,
+                void Function(int done, int total, int chars, int kind)? onProgress,
+                bool pageNumbers = false}) async {
+              final total = to - from + 1;
               final whole = await _fileText(path);
 
               // A legacy font PDF carries Devanagari in Latin slots: the letters look
@@ -2087,7 +2247,6 @@ jobs:
                 }
               }
 
-              final total = to - from + 1;
               // What the file's own text layer holds, page by page. pdfium writes one
               // part per page, so a part is a page even when it is empty.
               final raw = List<String>.filled(total, '');
@@ -2146,20 +2305,25 @@ jobs:
                 }
               }
 
-              final out = List<String>.filled(total, '');
-              final got = List<bool>.filled(total, false);
-              for (var k = 0; k < total; k++) {
-                if (!picture[k]) {
-                  out[k] = layer[k];
-                  got[k] = out[k].isNotEmpty;
+              // The file's own letters, for the pages that will be read from a picture.
+              // The file has every letter right and the word breaks wrong; the reading
+              // has the word breaks right and a few letters wrong; the two are put
+              // together. Fetched once, before the first page is handed over.
+              List<String> letters = const <String>[];
+              if (picture.contains(true)) {
+                try {
+                  final l = await _fileLetters(path, from, to);
+                  if (l.length >= total) letters = l;
+                } catch (_) {
+                  letters = const <String>[];
                 }
               }
 
+              PdfDocument? doc;
+              Directory? tmp;
               if (picture.contains(true)) {
                 lastOcrError = '';
                 lastOcrProblem = '';
-                PdfDocument? doc;
-                Directory? tmp;
                 try {
                   doc = await PdfDocument.openFile(path);
                   tmp = await getTemporaryDirectory();
@@ -2167,110 +2331,144 @@ jobs:
                   // the page pictures cannot be opened on this phone
                   doc = null;
                 }
-                if (doc != null && tmp != null) {
-                  try {
-                    for (var k = 0; k < total; k++) {
-                      if (!picture[k]) continue;
-                      onProgress(k + 1, total, -1, 0);
-                      var text = '';
-                      try {
-                        text = await _ocrPage(doc, from + k, tmp.path, mode);
-                      } catch (e) {
-                        text = '';
-                        lastOcrError = e.toString();
-                      }
-                      // A page that gave nothing and a reader that failed are two
-                      // different things: the first is a blank page, the second is a
-                      // phone that cannot read pictures at all, and the reader has to
-                      // hear about the second one.
-                      if (text.isEmpty && lastOcrError.isNotEmpty && lastOcrProblem.isEmpty) {
-                        lastOcrProblem = _ocrProblemLine(lastOcrError);
-                      }
-                      // A page that already had some of its own text keeps it unless the
-                      // picture read found more, so a thin page can never lose what the
-                      // file itself gave.
-                      if (text.isEmpty ||
-                          (layer[k].isNotEmpty && _letters(text) <= _letters(layer[k]))) {
-                        out[k] = layer[k];
-                      } else {
-                        out[k] = text;
-                      }
-                      got[k] = out[k].isNotEmpty;
-                      onProgress(k + 1, total, _letters(out[k]), got[k] ? 1 : 2);
-                    }
-                  } catch (_) {
-                    // one page's picture failing must not throw the whole book away
-                  } finally {
-                    try {
-                      await doc.close();
-                    } catch (_) {}
-                  }
-                }
-                // Whatever the pictures could not give, the file's own text still can.
-                // A page is only left empty when nothing at all was read from it.
-                for (var k = 0; k < total; k++) {
-                  if (picture[k] && out[k].isEmpty && layer[k].isNotEmpty) {
-                    out[k] = layer[k];
-                    got[k] = true;
-                  }
-                }
               }
 
-              // The file has every letter right and the word breaks wrong; the reading
-              // has the word breaks right and a few letters wrong. Put the two together
-              // for the pages that came from a picture. A page taken from the file's own
-              // text is left exactly as it is.
-              if (picture.contains(true)) {
-                try {
-                  final woven = await _weavePages(path, from, to, out);
-                  if (woven.length == out.length) {
-                    for (var k = 0; k < out.length; k++) {
-                      if (picture[k] && got[k] && woven[k].trim().isNotEmpty) {
-                        out[k] = woven[k];
-                      }
-                    }
-                  }
-                } catch (_) {
-                  // the picture reading stands on its own
-                }
-              }
-
-              // Where each page's words came from, so the reader can be told that a
-              // page was read from a picture and may carry mistakes.
-              final kinds = List<int>.filled(total, 0);
-              for (var k = 0; k < total; k++) {
-                if (!got[k]) {
-                  kinds[k] = 2;
-                } else if (picture[k] && out[k] != layer[k]) {
-                  kinds[k] = 1;
-                }
-              }
-
-              // A page that gave nothing keeps its place with a spoken note: no page is
-              // ever dropped without the reader hearing about it.
               var unread = 0;
-              for (var k = 0; k < total; k++) {
-                if (!got[k]) {
-                  out[k] = pageUnread;
-                  unread++;
+              try {
+                for (var k = 0; k < total; k++) {
+                  var page = '';
+                  var got = false;
+                  var fromPicture = false;
+                  if (!picture[k]) {
+                    page = layer[k];
+                    got = page.isNotEmpty;
+                  } else if (doc != null && tmp != null) {
+                    onProgress?.call(k + 1, total, -1, 0);
+                    var read = '';
+                    try {
+                      read = await _ocrPage(doc, from + k, tmp.path, mode);
+                    } catch (e) {
+                      read = '';
+                      lastOcrError = e.toString();
+                    }
+                    // A page that gave nothing and a reader that failed are two different
+                    // things: the first is a blank page, the second is a phone that
+                    // cannot read pictures at all, and the reader has to hear about the
+                    // second one.
+                    if (read.isEmpty &&
+                        lastOcrError.isNotEmpty &&
+                        lastOcrProblem.isEmpty) {
+                      lastOcrProblem = _ocrProblemLine(lastOcrError);
+                    }
+                    // A page that already had some of its own text keeps it unless the
+                    // picture read found more, so a thin page can never lose what the
+                    // file itself gave.
+                    if (read.isEmpty ||
+                        (layer[k].isNotEmpty && _letters(read) <= _letters(layer[k]))) {
+                      page = layer[k];
+                    } else {
+                      page = read;
+                      fromPicture = true;
+                    }
+                    got = page.isNotEmpty;
+                    if (fromPicture && got && k < letters.length) {
+                      try {
+                        final woven = _weave(letters[k], page);
+                        if (woven.trim().isNotEmpty) page = woven;
+                      } catch (_) {
+                        // the picture reading stands on its own
+                      }
+                    }
+                  }
+                  // Whatever a picture could not give, the file's own text still can. A
+                  // page is only left empty when nothing at all was read from it.
+                  if (!got && layer[k].isNotEmpty) {
+                    page = layer[k];
+                    got = true;
+                    fromPicture = false;
+                  }
+                  if (!got) {
+                    unread++;
+                    page = pageUnread;
+                  }
+                  final kind = !got ? 2 : (fromPicture && page != layer[k] ? 1 : 0);
+                  // The number is added only after the weave, so asking for it can never
+                  // cost the accurate reading.
+                  if (pageNumbers) page = 'Page ${from + k}.\n$page';
+                  onPage(k, page, kind);
+                  onProgress?.call(k + 1, total, _letters(got ? page : ''), kind);
                 }
+              } finally {
+                try {
+                  await doc?.close();
+                } catch (_) {}
               }
+
+              // A book whose every page came back empty is not a book: the caller has to
+              // hear about it rather than keep a shelf of blank pages.
               if (unread == total) {
                 throw Exception(
                     'No text was found in this PDF. $unread page(s) were read but '
                     'came back empty. Try Take Photo instead, or set the text '
                     'recognition language in Preferences.');
               }
+            }
 
-              // The number is added only after the weave, so asking for it can never
-              // cost the accurate reading.
-              if (pageNumbers) {
-                for (var k = 0; k < out.length; k++) {
-                  out[k] = 'Page ${from + k}.\n${out[k]}';
+            /// Reads one page of a PDF again, at better quality.
+            ///
+            /// The page is drawn finer and read with the large model, which is several
+            /// times slower, so this is only for a page that came out badly and only when
+            /// he asks for it. [pageNumber] is the PDF's own 1-based page number.
+            ///
+            /// Nothing better means null: the page he has is never thrown away for
+            /// nothing, and asking for a page again is never a way to lose it.
+            static Future<String?> readPageBetter(String path, int pageNumber) async {
+              PdfDocument? doc;
+              File? shot;
+              try {
+                doc = await PdfDocument.openFile(path);
+                final tmp = await getTemporaryDirectory();
+                final page = await doc.getPage(pageNumber);
+                final w = page.width;
+                final h = page.height;
+                var img = await page.render(
+                  width: w * 4.2,
+                  height: h * 4.2,
+                  format: PdfPageImageFormat.png,
+                  backgroundColor: '#FFFFFF',
+                );
+                if (img == null || img.bytes.isEmpty) {
+                  img = await page.render(
+                    width: w * 2.65,
+                    height: h * 2.65,
+                    format: PdfPageImageFormat.png,
+                    backgroundColor: '#FFFFFF',
+                  );
                 }
+                await page.close();
+                if (img == null || img.bytes.isEmpty) return null;
+                shot = File('${tmp.path}/again_$pageNumber.png');
+                await shot.writeAsBytes(img.bytes);
+                final r = await Tesseract.read(shot.path, better: true);
+                if (r != null) {
+                  lastTessConfidence = r.confidence;
+                  final t = cleanTesseract(r.text).trim();
+                  if (t.isNotEmpty) return t;
+                }
+                // The large model gave nothing, so the same finer picture goes to ML Kit:
+                // a page asked for again always comes back with something.
+                final t = await ocrFile(shot, 'auto');
+                return t.trim().isEmpty ? null : t;
+              } catch (_) {
+                return null;
+              } finally {
+                try {
+                  if (shot != null && await shot.exists()) await shot.delete();
+                } catch (_) {}
+                try {
+                  await doc?.close();
+                } catch (_) {}
               }
-              kindsOut?.addAll(kinds);
-              return out;
             }
 
             /// Reads an EPUB and keeps the book's own table of contents.
@@ -3653,6 +3851,7 @@ jobs:
 
           cat > lib/player_page.dart <<'VOICELEAF_LIB_PLAYER_PAGE_DART'
           import 'dart:async';
+          import 'dart:io';
 
           import 'package:flutter/material.dart';
           import 'package:flutter/semantics.dart';
@@ -3662,6 +3861,7 @@ jobs:
           import 'code_blocks.dart';
           import 'hindi_numbers.dart';
           import 'exporter.dart';
+          import 'extractors.dart';
           import 'lang_detect.dart';
           import 'models.dart';
           import 'playback_service.dart';
@@ -3686,7 +3886,12 @@ jobs:
           class PlayerPage extends StatefulWidget {
             final Book book;
             final bool autoStart;
-            const PlayerPage({super.key, required this.book, this.autoStart = false});
+
+            /// Set while the rest of the book is still being read. The pages of [book]
+            /// arrive one at a time, and nothing is written to the shelf until the whole
+            /// book is in: a half-read book is worse than a book that is late.
+            final LiveBook? live;
+            const PlayerPage({super.key, required this.book, this.autoStart = false, this.live});
             @override
             State<PlayerPage> createState() => _PlayerPageState();
           }
@@ -3704,6 +3909,9 @@ jobs:
             bool _saidTotal = false;
             /// True once the book has been removed at his "No": nothing may save it back.
             bool _gone = false;
+            /// True while the reading has caught up with the pages that are ready and is
+            /// waiting for the rest of the book.
+            bool _waitingForMore = false;
             /// True while the save question is on screen, so it is only asked once.
             bool _asking = false;
             late int page;
@@ -3756,12 +3964,62 @@ jobs:
               };
               _reportPlayback();
               AppPrefs.I.addListener(_onPrefsChanged);
+              _live = widget.live ?? LiveBook.of(book.id);
+              _live?.ready.addListener(_morePagesArrived);
+              _live?.trouble.addListener(_troubleArrived);
+            }
+
+            /// The handle for a book that is still being read, or null for a book that
+            /// was finished before it was opened. Taken once, when the page opens, so a
+            /// book that finishes while it is being read keeps its own handle.
+            LiveBook? _live;
+
+            /// How many pages the book will have. A book that is still being read knows
+            /// its own length before its pages are in, so "page 2 of 3" is never said
+            /// about a book of two hundred.
+            int get _totalPages => _live?.total ?? book.pages.length;
+
+            /// The rest of the book will not come: the reason is said out loud instead of
+            /// leaving him in front of a page that never turns.
+            void _troubleArrived() {
+              final line = _live?.trouble.value ?? '';
+              if (!mounted || line.isEmpty) return;
+              _waitingForMore = false;
+              if (playing) {
+                setState(() {
+                  playing = false;
+                });
+                _reportPlayback();
+              }
+              _sayLine(line);
+            }
+
+            /// A page arrived while he was reading. If the reading had caught up with the
+            /// pages that were ready, it carries on by itself; otherwise the screen is
+            /// simply redrawn, so the page count is right.
+            void _morePagesArrived() {
+              if (!mounted) return;
+              setState(() {});
+              if (!_waitingForMore) return;
+              if (page >= book.pages.length - 1) return;
+              _waitingForMore = false;
+              if (prefs.flag('pageTurn')) Sounds.play('pageflip');
+              setState(() {
+                page++;
+                _refreshText();
+                cur = 0;
+                curEnd = 0;
+              });
+              _afterPageTurn();
+              _play(0);
             }
 
             @override
             void dispose() {
               WidgetsBinding.instance.removeObserver(this);
               AppPrefs.I.removeListener(_onPrefsChanged);
+              _live?.ready.removeListener(_morePagesArrived);
+              _live?.trouble.removeListener(_troubleArrived);
               _sleepTimer?.cancel();
               _sleepTimer = null;
               ReadingBridge.detach();
@@ -3829,13 +4087,13 @@ jobs:
             /// file's own text, because a picture read can carry mistakes.
             String get _liveNote {
               final parts = <String>[
-                _saidTotal ? 'Page ${page + 1}' : 'Page ${page + 1} of ${book.pages.length}',
+                _saidTotal ? 'Page ${page + 1}' : 'Page ${page + 1} of $_totalPages',
               ];
               final ch = _chapter;
               if (ch != null) parts.add(ch);
               final src = book.sourceOf(page);
               if (src == 'picture') {
-                parts.add('This page was read from a picture, so it may have mistakes.');
+                parts.add('This page was read from its image, so it can be less accurate.');
               } else if (src == 'unread') {
                 parts.add('Nothing could be read on this page.');
               }
@@ -3892,6 +4150,11 @@ jobs:
               book.sentenceInBlock = _sentenceIndexAt(cur);
               book.page = page;
               book.offset = cur;
+              // A book that is still being read is not on the shelf yet, so there is no
+              // file to write and half a book must never be put there. The place is kept
+              // on the book itself and goes in with the rest of it when the last page
+              // lands.
+              if (_live != null && !_live!.complete) return;
               Storage.save(book);
             }
 
@@ -3962,6 +4225,29 @@ jobs:
                 });
                 _afterPageTurn();
                 _play(0);
+              } else if (_live != null && !_live!.complete) {
+                // The reading has caught up with the pages that are ready. It says so
+                // once and waits: the next page starts by itself when it is in. When the
+                // book could not be finished at all, that is said instead, so he is never
+                // left waiting for a page that is never coming.
+                if (_live!.problem.isNotEmpty) {
+                  setState(() {
+                    playing = false;
+                    cur = 0;
+                    curEnd = 0;
+                  });
+                  _reportPlayback();
+                  _sayLine(_live!.problem);
+                  return;
+                }
+                _waitingForMore = true;
+                setState(() {
+                  playing = false;
+                  cur = 0;
+                  curEnd = 0;
+                });
+                _reportPlayback();
+                _sayWaitingForMore();
               } else {
                 setState(() {
                   playing = false;
@@ -4116,7 +4402,7 @@ jobs:
                 await tts.setLanguage('en-US');
                 final where = _saidTotal
                     ? 'Page ${page + 1}'
-                    : 'Page ${page + 1} of ${book.pages.length}';
+                    : 'Page ${page + 1} of $_totalPages';
                 // The chapter is the book's own line. Our voice is English here, so a
                 // Devanagari chapter title is left to TalkBack, which reads it in the
                 // book's language; an English one is spoken with the rest.
@@ -4342,6 +4628,7 @@ jobs:
               showMenuSheet(context, [
                 MenuEntry(Icons.replay, 'Repeat This Sentence', _repeatSentence),
                 MenuEntry(Icons.play_arrow, 'Read From Here', _readFromHere),
+                MenuEntry(Icons.hd, 'Read This Page Again, Better Quality', _readBetter),
                 MenuEntry(Icons.chrome_reader_mode, 'Change Reading Navigation mode', _pickNavMode),
                 MenuEntry(Icons.language, 'Set Audiobook Language', _pickLanguage),
                 MenuEntry(Icons.record_voice_over, 'TTS and Voice Settings', _ttsSettings),
@@ -4482,7 +4769,7 @@ jobs:
               h.report(
                 playing: playing,
                 title: book.title,
-                where: 'Page ${page + 1} of ${book.pages.length}',
+                where: 'Page ${page + 1} of $_totalPages',
               );
             }
 
@@ -4650,6 +4937,84 @@ jobs:
                   context, MaterialPageRoute(builder: (_) => TranslatePage(book: book)));
               if (nb != null && mounted) {
                 toast(context, 'Translated audiobook "${nb.title}" added to your list.');
+              }
+            }
+
+            /// Says one English line in the app's own voice, with the book's language
+            /// put back afterwards so the reading carries on in its own language.
+            Future<void> _sayLine(String line) async {
+              try {
+                await tts.setSpeechRate(rate);
+                await tts.setPitch(pitch);
+                await tts.setLanguage('en-US');
+                await tts.speak(line);
+                final back = prefs.str('lang') ?? detectTtsLang(text);
+                if (back.isNotEmpty) await tts.setLanguage(back);
+                _autoLang = back;
+              } catch (_) {}
+            }
+
+            /// Says that the reading has caught up with the pages that are ready, so a
+            /// long silence is never mistaken for the app having stopped.
+            Future<void> _sayWaitingForMore() async {
+              try {
+                await tts.setSpeechRate(rate);
+                await tts.setPitch(pitch);
+                await tts.setLanguage('en-US');
+                await tts.speak('The rest of this book is still being read. '
+                    'Reading will go on by itself when the next page is ready.');
+                final back = prefs.str('lang') ?? detectTtsLang(text);
+                if (back.isNotEmpty) await tts.setLanguage(back);
+                _autoLang = back;
+              } catch (_) {}
+            }
+
+            /// Reads the page he is on again, at better quality.
+            ///
+            /// The page is drawn finer and read with the large Hindi model, which is
+            /// several times slower, so it only ever happens when he asks for it. The
+            /// text he already has is kept unless something better comes back.
+            Future<void> _readBetter() async {
+              final src = book.sourcePath;
+              if (src.isEmpty) {
+                await _sayLine('This book was not read from a file, so a page cannot '
+                    'be read again.');
+                return;
+              }
+              if (!src.toLowerCase().endsWith('.pdf')) {
+                await _sayLine('Only a page of a PDF can be read again.');
+                return;
+              }
+              if (!File(src).existsSync()) {
+                await _sayLine('The file this book came from is not on this phone any '
+                    'more, so this page cannot be read again.');
+                return;
+              }
+              final wasPlaying = playing;
+              await _pause();
+              await _sayLine('Reading this page again at better quality. '
+                  'This can take a little while.');
+              final t = await Extractors.readPageBetter(src, book.sourceFirstPage + page);
+              if (!mounted) return;
+              if (t == null || t.trim().isEmpty) {
+                await _sayLine('Nothing better could be read on this page, so the page '
+                    'stays as it is.');
+                if (wasPlaying) await _play(cur);
+                return;
+              }
+              book.pages[page] = t;
+              if (page < book.pageSource.length) book.pageSource[page] = 'picture';
+              await Storage.save(book);
+              setState(() {
+                _refreshText();
+                cur = 0;
+                curEnd = 0;
+              });
+              await _sayLine('This page was read again.');
+              if (wasPlaying) {
+                await _play(0);
+              } else {
+                _reportPlayback();
               }
             }
 
@@ -5022,7 +5387,7 @@ jobs:
                       child: Semantics(
                         header: true,
                         child: Txf('{1}/{2} | {3}',
-                            ['${page + 1}', '${book.pages.length}', book.title],
+                            ['${page + 1}', '$_totalPages', book.title],
                             textAlign: TextAlign.center,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
@@ -5466,6 +5831,8 @@ jobs:
           }
           VOICELEAF_LIB_STORAGE_DART
           cat > lib/models.dart <<'VOICELEAF_LIB_MODELS_DART'
+          import 'package:flutter/foundation.dart';
+
           class Bookmark {
             final int page;
             final int offset;
@@ -5519,6 +5886,14 @@ jobs:
             /// opens exactly where it was left. Null means "use offset".
             String? blockId;
             int? sentenceInBlock;
+            /// The file this book was read from, so a page that came out badly can be
+            /// read again later. Empty for a book with no file behind it (typed text, a
+            /// web page, or a book made by an older build).
+            String sourcePath;
+            /// The file's own number for the book's first page. A book made from pages 5
+            /// to 20 of a PDF starts at the file's page 5, and a page read again has to
+            /// name the same page the file does.
+            int sourceFirstPage;
             final DateTime created;
 
             Book({
@@ -5538,6 +5913,8 @@ jobs:
               this.ttsLocale = '',
               this.blockId,
               this.sentenceInBlock,
+              this.sourcePath = '',
+              this.sourceFirstPage = 1,
               DateTime? created,
             })  : chapters = chapters ?? [],
                   bookmarks = bookmarks ?? [],
@@ -5575,6 +5952,8 @@ jobs:
                   'ttsLocale': ttsLocale,
                   if (blockId != null) 'blockId': blockId,
                   if (sentenceInBlock != null) 'sentenceInBlock': sentenceInBlock,
+                  if (sourcePath.isNotEmpty) 'from': sourcePath,
+                  if (sourceFirstPage != 1) 'fromPage': sourceFirstPage,
                   'created': created.toIso8601String(),
                 };
 
@@ -5597,12 +5976,150 @@ jobs:
                       .toList(),
                   blockId: j['blockId'] as String?,
                   sentenceInBlock: j['sentenceInBlock'] as int?,
+                  sourcePath: (j['from'] as String?) ?? '',
+                  sourceFirstPage: (j['fromPage'] as int?) ?? 1,
                   ttsVoice: (j['ttsVoice'] as String?) ?? '',
                   ttsLocale: (j['ttsLocale'] as String?) ?? '',
                   created: DateTime.tryParse((j['created'] as String?) ?? ''),
                 );
           }
+
+          /// A book that is still being read.
+          ///
+          /// The first pages are handed to the player while the rest of the book is
+          /// still being worked on: [book]'s pages fill in one at a time, [ready] counts
+          /// how many are in, and nothing is written to the shelf until [complete] is
+          /// true. A book killed half way through is worse than a book that arrived
+          /// late, so a half-read book is never written down at all.
+          class LiveBook {
+            /// The books being read right now, by book id. The player finds its book's
+            /// handle here, so a book that is still growing can be opened by anything
+            /// that has the book, without threading a second argument through the app.
+            static final Map<String, LiveBook> _open = {};
+
+            /// The handle for a book that is still being read, or null for a finished
+            /// book.
+            static LiveBook? of(String bookId) => _open[bookId];
+
+            final Book book;
+
+            /// How many pages the book will have when it is finished.
+            final int total;
+
+            /// How many pages are ready to be read right now.
+            final ValueNotifier<int> ready = ValueNotifier<int>(0);
+
+            /// True once every page is in and the book may be saved.
+            bool complete = false;
+
+            /// Why the book could not be finished, in words fit to be spoken. Empty when
+            /// nothing went wrong.
+            String problem = '';
+
+            /// Carries [problem] to whoever is reading the book at the moment it happens,
+            /// so a reader waiting for the next page is told instead of left waiting.
+            final ValueNotifier<String> trouble = ValueNotifier<String>('');
+
+            /// True once he has closed or cancelled the screen: the reading stops at the
+            /// next page and the book is never written down.
+            bool cancelled = false;
+
+            LiveBook(this.book, this.total);
+
+            /// Puts the book where its player can find it.
+            void register() {
+              _open[book.id] = this;
+            }
+
+            /// Every page is in and the book has been saved: it is an ordinary book from
+            /// here on.
+            void finish() {
+              complete = true;
+              _open.remove(book.id);
+            }
+          }
           VOICELEAF_LIB_MODELS_DART
+          cat > lib/tesseract.dart <<'VOICELEAF_LIB_TESSERACT_DART'
+          import 'package:flutter/services.dart';
+
+          /// What Tesseract read on one page of a book.
+          class TessRead {
+            /// The words, in reading order, as the engine gave them.
+            final String text;
+
+            /// The engine's own average confidence for the page, 0 to 100. It is the
+            /// engine's opinion, not a promise: it is kept so a page that came out badly
+            /// can be recognised as such instead of being trusted blindly.
+            final int confidence;
+
+            /// How many words the engine was sure enough about to report.
+            final int words;
+
+            const TessRead(this.text, this.confidence, this.words);
+          }
+
+          /// The Tesseract engine, reached through a channel to Android.
+          ///
+          /// Google's ML Kit is quick, but it drops and moves Hindi vowel signs, and a
+          /// word with a moved matra is a different word. Tesseract reads Devanagari with
+          /// the marks in place. So Devanagari pages are read by Tesseract and the other
+          /// scripts stay with ML Kit; if the engine cannot be loaded on a phone at all,
+          /// ML Kit reads Devanagari as it did before, so the app is never worse off
+          /// than it was.
+          ///
+          /// Nothing here throws: a page that cannot be read is a page that comes back
+          /// empty, and the reason is kept in [lastError] so the reader can be told.
+          class Tesseract {
+            static const MethodChannel _ch = MethodChannel('shravix/tesseract');
+
+            /// True once the engine has answered at least once on this phone.
+            static bool ready = false;
+
+            /// Why the engine could not be used, in the phone's own words. Empty when
+            /// the last call worked.
+            static String lastError = '';
+
+            /// How many pages were read by Tesseract since the app started. Used only to
+            /// tell a phone that has never managed it from one that has.
+            static int pagesRead = 0;
+
+            /// Reads one picture of a page.
+            ///
+            /// [better] uses the large model and is several times slower, so it is only
+            /// for a page he asks for again.
+            static Future<TessRead?> read(String imagePath, {bool better = false}) async {
+              try {
+                final r = await _ch.invokeMethod<Map<Object?, Object?>>('read', {
+                  'path': imagePath,
+                  'model': better ? 'best' : 'fast',
+                });
+                if (r == null) {
+                  lastError = 'the engine gave nothing back';
+                  return null;
+                }
+                ready = true;
+                lastError = '';
+                pagesRead++;
+                return TessRead(
+                  (r['text'] as String?) ?? '',
+                  (r['confidence'] as num?)?.toInt() ?? 0,
+                  (r['words'] as num?)?.toInt() ?? 0,
+                );
+              } on PlatformException catch (e) {
+                // A phone where the engine cannot start is a fact about that phone, not
+                // a fault in the page: it is kept and ML Kit takes over.
+                lastError = e.message ?? e.code;
+                return null;
+              } on MissingPluginException {
+                lastError = 'the engine is not part of this build';
+                return null;
+              } catch (e) {
+                lastError = e.toString();
+                return null;
+              }
+            }
+          }
+          VOICELEAF_LIB_TESSERACT_DART
           cat > lib/pdf_export.dart <<'VOICELEAF_LIB_PDF_EXPORT_DART'
           import 'dart:convert';
           import 'dart:io';
@@ -6460,12 +6977,24 @@ jobs:
                 await _one.stop();
                 // his own file wins when there is one, otherwise the generated wav
                 try {
-                  await _one.play(AssetSource('snd_$name.mp3'), volume: 1.0);
+                  await _one.play(AssetSource('snd_$name.mp3'), volume: _quiet);
                 } catch (_) {
-                  await _one.play(AssetSource('snd_$name.wav'), volume: 1.0);
+                  await _one.play(AssetSource('snd_$name.wav'), volume: _quiet);
                 }
               } catch (_) {}
             }
+            /// TalkBack speaks into the same ear as these sounds, so while a screen
+            /// reader is on they are held right down: loud enough to be heard, quiet
+            /// enough never to sit on top of a word.
+            static double get _quiet {
+              try {
+                final f = WidgetsBinding.instance.platformDispatcher.accessibilityFeatures;
+                return f.accessibleNavigation ? 0.3 : 1.0;
+              } catch (_) {
+                return 1.0;
+              }
+            }
+
             static Timer? _watchdog;
 
             static Future<void> loop(String name) async {
@@ -6474,9 +7003,9 @@ jobs:
                 await _loop.stop();
                 await _loop.setReleaseMode(ReleaseMode.loop);
                 try {
-                  await _loop.play(AssetSource('snd_$name.mp3'), volume: 0.55);
+                  await _loop.play(AssetSource('snd_$name.mp3'), volume: 0.55 * _quiet);
                 } catch (_) {
-                  await _loop.play(AssetSource('snd_$name.wav'), volume: 0.55);
+                  await _loop.play(AssetSource('snd_$name.wav'), volume: 0.55 * _quiet);
                 }
               } catch (_) {}
                 // a loop with no end is a bug, so it ends itself
@@ -6552,2350 +7081,6 @@ jobs:
             record_linux: 1.3.1
           VOICELEAF_PUBSPEC_YAML
 
-          cat > assets/hindi_words.txt <<'VOICELEAF_ASSETS_HINDI_WORDS_TXT'
-          के
-          में
-          की
-          है
-          से
-          का
-          को
-          और
-          पर
-          ने
-          हैं
-          लिए
-          भी
-          नहीं
-          एक
-          इस
-          कि
-          कर
-          तो
-          हो
-          किया
-          ही
-          करने
-          करें
-          साथ
-          यह
-          अपने
-          था
-          गया
-          ये
-          आप
-          या
-          बाद
-          क्या
-          तक
-          कहा
-          रहे
-          अब
-          दिया
-          जो
-          रहा
-          किसी
-          कुछ
-          रही
-          भारत
-          कोई
-          अपनी
-          थी
-          हुए
-          आज
-          पहले
-          चुनाव
-          अन्य
-          हुआ
-          जा
-          होने
-          करते
-          वाले
-          लेकिन
-          सबसे
-          एवं
-          इन
-          समय
-          फिर
-          द्वारा
-          गई
-          सकते
-          थे
-          दिन
-          दो
-          जाता
-          होता
-          साल
-          नाम
-          गए
-          होगा
-          हम
-          सरकार
-          बात
-          बारे
-          वह
-          जब
-          देश
-          काम
-          मोदी
-          बार
-          रूप
-          दी
-          दुनिया
-          मैं
-          सभी
-          हुई
-          तरह
-          आपको
-          लोगों
-          सकता
-          घर
-          खबरें
-          करना
-          बहुत
-          फिल्म
-          कई
-          भारतीय
-          कैसे
-          सिंह
-          इसके
-          वो
-          लोग
-          देखें
-          जाने
-          हर
-          लेकर
-          वाली
-          अगर
-          अधिक
-          वीडियो
-          चाहिए
-          प्रदेश
-          होती
-          पुलिस
-          तथा
-          कम
-          दिल्ली
-          कारण
-          अपना
-          ऐसे
-          जानकारी
-          हमारे
-          उनके
-          यहां
-          उसके
-          पास
-          ऐसा
-          करे
-          जीवन
-          आपके
-          करता
-          उन्होंने
-          जी
-          वे
-          बड़ी
-          राज्य
-          ज्यादा
-          लिया
-          शुरू
-          पंजाब
-          उन्हें
-          होगी
-          यूपी
-          मेरे
-          हिंदी
-          उसे
-          करोड़
-          देने
-          मुझे
-          बीच
-          उस
-          सकती
-          प्रयोग
-          मे
-          महिला
-          नई
-          लगा
-          सेक्स
-          ले
-          जाती
-          किस
-          श्री
-          आपकी
-          तीन
-          बताया
-          कभी
-          इंडिया
-          होते
-          पानी
-          टीम
-          विधानसभा
-          हरियाणा
-          शादी
-          हमें
-          उनकी
-          विकास
-          क्षेत्र
-          खान
-          दे
-          दौरान
-          क्यों
-          बना
-          वाला
-          दोनों
-          ना
-          यदि
-          मेरी
-          उत्तर
-          जारी
-          बच्चों
-          पार्टी
-          कौन
-          बड़ा
-          अनुसार
-          बनाने
-          पूरी
-          वर्ष
-          पहली
-          उपयोग
-          जानिए
-          संपर्क
-          प्राप्त
-          जैसे
-          जाएगा
-          पता
-          लाख
-          मौत
-          प्रकार
-          कांग्रेस
-          फरवरी
-          पढ़ें
-          खास
-          उसकी
-          आपका
-          शहर
-          खिलाफ
-          बैंक
-          ओर
-          परीक्षा
-          इसे
-          मैंने
-          नए
-          हाथ
-          कुमार
-          ख़बरें
-          विशेष
-          मामले
-          दूर
-          शामिल
-          नजर
-          कंपनी
-          दिए
-          जानें
-          अपडेट
-          बाहर
-          सब
-          आगे
-          रुपये
-          बड़े
-          अभी
-          सामने
-          लड़की
-          बंद
-          लिये
-          मीडिया
-          किए
-          ऐसी
-          मंदिर
-          शिक्षा
-          बिना
-          जाते
-          अखिलेश
-          उपाय
-          मंत्री
-          मुख्य
-          नही
-          पूर्व
-          करेंगे
-          आने
-          भाजपा
-          यादव
-          शरीर
-          कहते
-          करती
-          आया
-          भर्ती
-          कार्य
-          परिवार
-          मदद
-          टीवी
-          पेज
-          बन
-          खुद
-          काफी
-          मिल
-          लगी
-          चाहते
-          कहानी
-          सूचना
-          क्लिक
-          व्यक्ति
-          रात
-          इससे
-          खेल
-          यहाँ
-          तैयार
-          सिर्फ
-          मिला
-          विश्व
-          दिल
-          होना
-          दें
-          बॉलीवुड
-          महिलाओं
-          तस्वीरें
-          रहने
-          केवल
-          जुड़े
-          दवा
-          दूसरे
-          योजना
-          पूरा
-          आदि
-          देख
-          वजह
-          करके
-          इसलिए
-          विदेश
-          पसंद
-          नया
-          विभाग
-          गयी
-          पीएम
-          दर्ज
-          होंगे
-          बिहार
-          लेने
-          हजार
-          बोले
-          सेवा
-          स्थान
-          संबंधित
-          नीचे
-          मेरा
-          फेसबुक
-          इसी
-          ऑफ
-          मुंबई
-          रिपोर्ट
-          समाज
-          जाना
-          शेयर
-          कोर्ट
-          सही
-          इसका
-          स्कूल
-          आई
-          क्राइम
-          पटना
-          पाकिस्तान
-          दिनों
-          बीजेपी
-          मन
-          धर्म
-          खबर
-          भर
-          मोबाइल
-          सी
-          कृपया
-          बस
-          स्थिति
-          भगवान
-          तब
-          देखने
-          तुम
-          बच्चे
-          नोटबंदी
-          हूँ
-          क्योंकि
-          लें
-          चार
-          लाभ
-          जगह
-          वेबसाइट
-          डाउनलोड
-          ध्यान
-          आम
-          प्रधानमंत्री
-          कार्यक्रम
-          सुरक्षा
-          क्रम
-          स्पोर्ट्स
-          पृष्ठ
-          करो
-          पत्नी
-          अफेयर्स
-          उसने
-          पांच
-          फोन
-          अलग
-          प्यार
-          हेतु
-          विवरण
-          राष्ट्रीय
-          अच्छा
-          नेता
-          देखा
-          किये
-          मुख्यमंत्री
-          प्रमुख
-          जाए
-          इसमें
-          इतिहास
-          रुपए
-          उनका
-          आवेदन
-          चीन
-          आधार
-          बातें
-          राशि
-          मिली
-          दर्द
-          प्रति
-          मां
-          देते
-          इस्तेमाल
-          मार्च
-          जाएंगे
-          शब्द
-          गुरमेहर
-          जवाब
-          टेस्ट
-          उसका
-          बेटी
-          निर्माण
-          रंग
-          हमारी
-          ली
-          गांव
-          जहां
-          अधिकारी
-          इसकी
-          भाषा
-          चल
-          स्वास्थ्य
-          बनाया
-          सलमान
-          पहला
-          बने
-          फोटो
-          मंत्र
-          जन्म
-          गांधी
-          जिला
-          प्रयोगकर्ता
-          खाने
-          खाना
-          नंबर
-          नोट
-          पाने
-          अच्छी
-          रफ़्तार
-          न्यूज़
-          मिनट
-          कार
-          चुके
-          कीमत
-          स्थित
-          क्रिकेट
-          उन
-          राहुल
-          शर्मा
-          पति
-          रह
-          अमेरिका
-          हिन्दी
-          अंतिम
-          जांच
-          आए
-          केंद्र
-          अलावा
-          जान
-          नगर
-          विषय
-          करेंट
-          बाजार
-          उपलब्ध
-          पूजा
-          बजे
-          उत्पादों
-          गिरफ्तार
-          उत्पाद
-          सेना
-          हूं
-          नीति
-          शिव
-          भाई
-          ऊपर
-          जिस
-          ठीक
-          अध्यक्ष
-          गये
-          जिले
-          महीने
-          पिछले
-          लगे
-          पीछे
-          सामग्री
-          जाएगी
-          स्मार्टफोन
-          बजट
-          पत्र
-          विज्ञान
-          चूत
-          लगता
-          चरण
-          जनता
-          लॉन्च
-          कार्ड
-          करीब
-          आपने
-          मिलने
-          संख्या
-          असर
-          दिवस
-          जिसमें
-          सुझाव
-          आरोप
-          परिणाम
-          मांग
-          लंड
-          विचार
-          भाग
-          उम्र
-          सवाल
-          सहित
-          पूरे
-          सोशल
-          माँ
-          कहीं
-          पद
-          बाल
-          वहीं
-          राम
-          कविता
-          रखने
-          देता
-          सुबह
-          बनी
-          प्रदर्शन
-          हत्या
-          आदेश
-          यात्रा
-          ट्विटर
-          सरकारी
-          पिता
-          स्तर
-          नौकरी
-          दूसरी
-          सपा
-          आयोग
-          शो
-          चुदाई
-          जिससे
-          वालों
-          लाल
-          लाइव
-          हमेशा
-          हाल
-          प्रेम
-          होम
-          उपचार
-          ऑस्कर
-          प्रभाव
-          मिलेगा
-          जीत
-          विभिन्न
-          चर्चा
-          राय
-          गाने
-          कब
-          चुनें
-          लेख
-          तरफ
-          स्टार
-          संबंध
-          ट्रंप
-          पेश
-          प्रदान
-          तरीके
-          वायरल
-          याद
-          जरा
-          खत्म
-          जमा
-          शर्तें
-          क्षमता
-          संदेश
-          लेते
-          साइट
-          खबरों
-          जनवरी
-          रखा
-          जानते
-          जिसे
-          यही
-          बालों
-          भास्कर
-          इलाज
-          उच्च
-          कपूर
-          अनुभव
-          समस्या
-          हटके
-          इतना
-          सेवन
-          नरेंद्र
-          घरेलू
-          माना
-          निर्माताओं
-          बयान
-          छोड़
-          जल
-          ईमेल
-          लड़कियों
-          रेलवे
-          ख़बर
-          रोग
-          देर
-          भविष्य
-          कॉमेंट
-          शक्ति
-          अंदर
-          अंक
-          बल्कि
-          जिसके
-          इलाहाबाद
-          मामला
-          कहना
-          प्रयास
-          नियम
-          प्रतिशत
-          देना
-          सामान्य
-          दुष्प्रभाव
-          बनने
-          होकर
-          तहत
-          जल्द
-          मैच
-          महत्वपूर्ण
-          जरूरत
-          मिले
-          सूची
-          हासिल
-          जरूरी
-          विधि
-          आसान
-          जेल
-          फायदे
-          योग
-          लगाया
-          अर्थ
-          राजस्थान
-          लगभग
-          कुल
-          जबकि
-          जुर्म
-          वहां
-          ट्रेन
-          कोशिश
-          तेल
-          कोहली
-          बोर्ड
-          पैसे
-          जरूर
-          दोस्तों
-          समिति
-          कॉलेज
-          चला
-          सदस्य
-          लग
-          राष्ट्रपति
-          घंटे
-          विराट
-          विवाद
-          दूध
-          शराब
-          शिक्षक
-          सुधार
-          राशिफल
-          छात्रों
-          पड़ा
-          ऑनलाइन
-          भारी
-          मतदान
-          ग्राम
-          लिंक
-          स्त्री
-          हार
-          ज्ञान
-          कल
-          धन
-          छोटे
-          मिलता
-          रहते
-          विरोध
-          पोस्ट
-          रिलीज
-          माध्यम
-          बता
-          वापस
-          रहता
-          बेहतर
-          करेगा
-          कपड़े
-          बैठक
-          लगातार
-          लोकप्रिय
-          सामाजिक
-          लागू
-          पहुंचे
-          रखें
-          कमी
-          दैनिक
-          राजनीति
-          पुराने
-          नुकसान
-          देखकर
-          कश्मीर
-          प्रियंका
-          तौर
-          पूर्ण
-          खुलासा
-          सड़क
-          तेज
-          बेटे
-          व्यवस्था
-          बढ़
-          चलते
-          कानपुर
-          समर्थन
-          सलाह
-          थीं
-          बिजली
-          भोजपुरी
-          वोट
-          समारोह
-          समाचार
-          बेहद
-          मुस्लिम
-          जाएं
-          डॉक्टर
-          विज्ञापन
-          प्रक्रिया
-          निम्नलिखित
-          घटना
-          बाबा
-          पेट
-          सीमा
-          देंगे
-          तैयारी
-          विधायक
-          सुरक्षित
-          सा
-          उसी
-          समझ
-          छात्र
-          टिप्स
-          वाराणसी
-          अधिकार
-          आते
-          आता
-          एंड
-          राजा
-          इंदौर
-          उपकरण
-          फैसला
-          आग
-          आदमी
-          कितनी
-          समेत
-          कितने
-          लखनऊ
-          राज
-          तय
-          गुजरात
-          विवाह
-          ताकि
-          अवसर
-          देवी
-          हमला
-          दिखाई
-          प्रबंधन
-          कृषि
-          मौजूद
-          जिंदगी
-          युवा
-          अप्रैल
-          त्वचा
-          हालांकि
-          करेगी
-          बोली
-          डॉ
-          हमारा
-          आयोजन
-          बदल
-          गीत
-          अभियान
-          कह
-          शब्दकोश
-          आती
-          लिखा
-          देती
-          टिकट
-          सात
-          दर
-          लगाने
-          घायल
-          मूल्य
-          आयोजित
-          खूबसूरत
-          गंभीर
-          चिकित्सक
-          आर्थिक
-          चिकित्सा
-          भाभी
-          तस्वीर
-          नदी
-          चुकी
-          फिल्मों
-          सेक्सी
-          गोपनीयता
-          मुताबिक
-          हों
-          पासवर्ड
-          अगले
-          रिकॉर्ड
-          भुगतान
-          दवाओं
-          नोटिफिकेशन
-          मानव
-          प्रचार
-          मात्रा
-          प्रवेश
-          कदम
-          जैसी
-          भोजन
-          सके
-          अक्षय
-          पालन
-          रहेगा
-          वेतन
-          दोस्त
-          कितना
-          फीसदी
-          देशों
-          बदलाव
-          प्रयोगकर्ताओं
-          रख
-          शिकायत
-          लिंग
-          अहमदाबाद
-          ब्राउज़र
-          कानून
-          रन
-          चेहरे
-          रैली
-          सुप्रीम
-          गलत
-          लेना
-          डांस
-          पाया
-          अभिनेत्री
-          सारे
-          पुरुष
-          समूह
-          लुक
-          देखते
-          उत्तराखंड
-          बढ़ाने
-          हमने
-          गलती
-          सफलता
-          शाहरुख
-          बंगाल
-          व्यापार
-          फैशन
-          आवश्यक
-          हमले
-          टैबलेट
-          प्रसाद
-          पढ़े
-          रहें
-          शुभ
-          शाह
-          परेशान
-          कराने
-          वक्त
-          किसानों
-          हमसे
-          शैली
-          सपना
-          केस
-          वर्तमान
-          अध्ययन
-          अस्पताल
-          शाम
-          फ्री
-          पे
-          कंगना
-          रहती
-          कहाँ
-          जैसा
-          सेहत
-          फॉलो
-          सहायता
-          ज़्यादा
-          जियो
-          शायद
-          अभिनेता
-          प्रकाश
-          एक्सप्रेस
-          रिफ्रेश
-          ऑस्ट्रेलिया
-          लिखें
-          रेल
-          डिजाइन
-          पदों
-          अच्छे
-          पैसा
-          युवक
-          सिर
-          प्रतिक्रिया
-          जल्दी
-          अथवा
-          प्रश्न
-          छोटी
-          हैरान
-          पहचान
-          कैंसर
-          संघ
-          परिवर्तन
-          मौके
-          उत्पादन
-          प्रत्येक
-          टेनिस
-          राज्यों
-          ताजा
-          सुविधा
-          शनिवार
-          पैदा
-          वापसी
-          साफ
-          गुणवत्ता
-          रिव्यू
-          अधिकारियों
-          माता
-          सूर्य
-          इनके
-          आकार
-          गुरु
-          मशीन
-          किसान
-          बहन
-          उससे
-          परिचय
-          विजय
-          शहीद
-          आमिर
-          उदयपुर
-          सप्ताह
-          दिशा
-          प्रभावित
-          मौसम
-          बीमारी
-          वजन
-          कर्मचारियों
-          जिसका
-          खुराक
-          विदेशी
-          बलिया
-          प्रथम
-          स्पेशल
-          भाव
-          मार
-          सफल
-          आरोपी
-          सच
-          खिलाड़ी
-          संयुक्त
-          स्वयं
-          चयन
-          सनी
-          पहुंची
-          बनाए
-          घोषणा
-          सम्मान
-          फल
-          चुका
-          करियर
-          शुरुआत
-          चाहती
-          मध्य
-          मत
-          सम्पर्क
-          देखिए
-          पसंदीदा
-          संगठन
-          मौका
-          मायावती
-          चाहता
-          दूसरा
-          देखभाल
-          लेखक
-          बोल
-          कौर
-          आतंकी
-          खुश
-          खराब
-          कार्यालय
-          विडियो
-          वृद्धि
-          देकर
-          अमिताभ
-          रोड
-          खाते
-          पूजन
-          मुलायम
-          भूल
-          अतिरिक्त
-          ट्रेलर
-          कार्रवाई
-          चैनल
-          पड़
-          कमाई
-          दृश्य
-          आवश्यकता
-          संस्कृति
-          तेजी
-          मिलेगी
-          दर्शन
-          साबित
-          सीएम
-          डिग्री
-          धार्मिक
-          चुनावी
-          केजरीवाल
-          पंचायत
-          पल
-          मतलब
-          वर्ग
-          लोक
-          सामान
-          सांसद
-          कंपनियों
-          स्थानीय
-          कप
-          मूल
-          रक्षा
-          हॉट
-          पुणे
-          तुलना
-          खोज
-          विश्वविद्यालय
-          सोमवार
-          सभा
-          हिस्सा
-          शायरी
-          कप्तान
-          किताब
-          हे
-          वही
-          ओडिशा
-          खर्च
-          सुनवाई
-          खूब
-          मेरठ
-          नींद
-          महाराष्ट्र
-          डर
-          कला
-          ट्वीट
-          दल
-          भूमिका
-          तरीका
-          बुधवार
-          मजबूत
-          शिक्षकों
-          पुरानी
-          लाइफ
-          गुड़गांव
-          रानी
-          क्रिया
-          रोजगार
-          समीक्षा
-          जायेगा
-          आखिर
-          मुश्किल
-          देगा
-          पहुंचा
-          सोने
-          स्वागत
-          शासन
-          तुरंत
-          संग
-          पैक
-          डेटा
-          स्टोरी
-          राजनीतिक
-          लॉग
-          पहुंच
-          छोटा
-          होली
-          ब्लॉग
-          सीटों
-          शानदार
-          बैंकों
-          दस
-          तभी
-          तीसरे
-          शिवसेना
-          धोनी
-          यानी
-          सहायक
-          दक्षिण
-          ला
-          बॉक्स
-          माह
-          मुक्त
-          जमीन
-          सुंदर
-          सोच
-          लड़के
-          संपादकीय
-          स्थापित
-          पाएं
-          गंगा
-          हटा
-          इंतजार
-          दंगल
-          स्टेशन
-          स्तन
-          संत
-          पड़ता
-          बेस्ट
-          देव
-          राहत
-          मेघालय
-          रेप
-          इतनी
-          अनुवाद
-          डाल
-          मैदान
-          मंगलवार
-          अक्षर
-          ऑफिस
-          रोक
-          अगस्त
-          विश्वास
-          जाकर
-          इन्हें
-          मात्र
-          जयपुर
-          गर्म
-          कैमरा
-          कहां
-          संजय
-          अमेरिकी
-          महसूस
-          देखे
-          नेताओं
-          हां
-          उनसे
-          मॉडल
-          निर्देश
-          अवॉर्ड
-          केंद्रीय
-          दावा
-          जीता
-          गर्भावस्था
-          फ़ोटो
-          कराया
-          मुफ्त
-          सचिव
-          आवाज
-          काल
-          तकनीक
-          विद्यालय
-          निकल
-          लंबे
-          प्रशासन
-          बुक
-          अवधि
-          पक्ष
-          थोड़ी
-          संदर्भ
-          सीट
-          इतने
-          तुम्हारे
-          रविवार
-          कथा
-          ग्रामीण
-          सर्च
-          जवान
-          डी
-          निजी
-          पार
-          रिलायंस
-          उम्मीद
-          रखना
-          टॉप
-          साइन
-          बातों
-          भूमि
-          वैसे
-          न्यूनतम
-          पुस्तक
-          अनेक
-          स्नातक
-          स्थापना
-          सारी
-          पश्चिम
-          बाहुबली
-          पुत्र
-          समान
-          पूछा
-          स्टेट
-          सुपर
-          पुरुषों
-          बताते
-          चले
-          श्रेणी
-          कहानियाँ
-          तू
-          ऊर्जा
-          पी
-          नियमित
-          जुड़ी
-          हटाने
-          वन
-          साहित्य
-          अप
-          छह
-          उठा
-          जानने
-          दिसंबर
-          मंत्रालय
-          पर्यावरण
-          पाक
-          काले
-          चली
-          सहयोग
-          शुल्क
-          खज़ाना
-          स्पष्ट
-          समाप्त
-          लक्षण
-          मगर
-          इंडियन
-          आये
-          चौधरी
-          लगाई
-          रखे
-          बोला
-          क्षेत्रों
-          कर्मचारी
-          करनी
-          गाना
-          लोगो
-          मित्रों
-          कैसा
-          फिल्में
-          बावजूद
-          बिग
-          नीतीश
-          गाड़ी
-          सजा
-          साझा
-          चाहे
-          स्कूलों
-          संगीत
-          पुरस्कार
-          देसी
-          अमित
-          इंटरनेट
-          बचने
-          निशाना
-          शिकार
-          संभव
-          ग्रह
-          परामर्श
-          उसमें
-          डे
-          अपराध
-          पाना
-          सो
-          इंग्लैंड
-          जहाँ
-          पड़ी
-          वरना
-          सर्जरी
-          युद्ध
-          भीतर
-          अंग्रेजी
-          दीपिका
-          स्वामी
-          हॉकी
-          सेटिंग्स
-          उचित
-          आधारित
-          गठबंधन
-          नयी
-          लगती
-          स्क्रीन
-          फूल
-          विस्तार
-          शूटिंग
-          निकाल
-          डाला
-          संबंधी
-          रखेंगे
-          महिलाएं
-          छत्तीसगढ़
-          इनकी
-          धमकी
-          परीक्षण
-          निर्णय
-          आलेख
-          मना
-          समाजवादी
-          एक्ट्रेस
-          सेट
-          खड़ा
-          लीक
-          करण
-          मनुष्य
-          वहाँ
-          हाथों
-          प्रकाशित
-          बनाई
-          जरिए
-          प्रस्ताव
-          मार्ग
-          आनंद
-          पर्सनल
-          आंखों
-          खाता
-          प्रसिद्ध
-          पुदुच्चेरी
-          रोज
-          गोली
-          आसानी
-          जाये
-          अंदाज
-          पटेल
-          पीने
-          ताज़ा
-          प्राकृतिक
-          मुद्दे
-          कंप्यूटर
-          हड़ताल
-          महाशिवरात्रि
-          बिक्री
-          लक्ष्य
-          रखते
-          टोटके
-          सीरीज
-          अक्सर
-          सिटी
-          बदलकर
-          जाति
-          भीड़
-          संविधान
-          जैन
-          पाकिस्तानी
-          टिप्पणी
-          नियंत्रण
-          दोष
-          अरब
-          वित्त
-          दिखा
-          जय
-          मिलते
-          ऐलान
-          मनाया
-          संपत्ति
-          एयरटेल
-          कृष्ण
-          पा
-          कारोबार
-          प्रणाली
-          सहवाग
-          बदला
-          थोड़ा
-          बढ़ा
-          अली
-          जुलाई
-          उदाहरण
-          शब्दों
-          कमरे
-          सौंदर्य
-          मशहूर
-          कपिल
-          हफ्ते
-          ऐप
-          खड़े
-          तकनीकी
-          केन्द्र
-          समीक्षाएं
-          उत्पन्न
-          शुक्रवार
-          जोर
-          रस
-          मई
-          प्रशिक्षण
-          हाउस
-          घोषित
-          चलने
-          अजय
-          फायदा
-          वर्ल्ड
-          टैक्स
-          खतरा
-          बनाना
-          लाइन
-          शव
-          भेज
-          निर्देशों
-          वर्षों
-          कोश
-          गूगल
-          ऑफर
-          उद्योग
-          प्रस्तुत
-          निगम
-          रहेंगे
-          विकसित
-          मिलकर
-          मिलती
-          तीसरी
-          अचानक
-          झारखंड
-          संरक्षण
-          हवा
-          बारिश
-          निवेश
-          थाना
-          स्थल
-          गाजियाबाद
-          आंदोलन
-          डिजिटल
-          सर्वेक्षण
-          जिसने
-          महाराज
-          जिन
-          चीनी
-          परेशानी
-          दरभंगा
-          दौर
-          अहम
-          शारीरिक
-          खेती
-          शख्स
-          आठ
-          पड़े
-          परिषद
-          महत्व
-          रहस्य
-          बैठे
-          हिन्दू
-          रंगून
-          लव
-          भेजा
-          हालत
-          अंत
-          आपूर्ति
-          गैलरी
-          मुंह
-          उद्देश्य
-          ब्राउजर
-          इनमें
-          हाई
-          झटका
-          बसपा
-          स्वीकार
-          वस्तु
-          जौनपुर
-          भोपाल
-          राजधानी
-          पढ़ने
-          जून
-          दिनांक
-          अभिषेक
-          कड़ी
-          डॉलर
-          बॉस
-          प्लस
-          आहार
-          बडी
-          कबीर
-          राष्ट्र
-          रहना
-          निकली
-          चलता
-          सेंटर
-          फाइनेंस
-          संसद
-          भवन
-          तनाव
-          शांति
-          कन्या
-          आंध्र
-          छवि
-          पोस्टर
-          नोटिफिकेशंस
-          अनुमति
-          चित्र
-          मेट्रो
-          होटल
-          खाली
-          रहेगी
-          बच्चा
-          युवाओं
-          शनि
-          एयर
-          निर्धारित
-          बाकी
-          गर्मी
-          सकेंगे
-          शीर्ष
-          संभावना
-          नये
-          पकड़
-          इंसान
-          नेतृत्व
-          इलाके
-          भूलकर
-          रोचक
-          लिस्ट
-          नज़र
-          फाइल
-          दिखाया
-          लड़ाई
-          तिथि
-          जिसकी
-          मज़ा
-          स्टाइल
-          चाय
-          विकल्प
-          खून
-          टक्कर
-          बेहतरीन
-          ट्रेंडिंग
-          सफेद
-          सफर
-          गांड
-          अंतरराष्ट्रीय
-          धीरे
-          नियमों
-          ख़बरों
-          गैस
-          औरत
-          इंच
-          औरंगाबाद
-          जंगल
-          आखिरी
-          सुर्खियों
-          रोकने
-          पढ़ते
-          बल
-          हिंदू
-          चोरी
-          आपत्ति
-          कही
-          खोजें
-          विकेट
-          पैर
-          छूट
-          मृत्यु
-          बनाकर
-          भेजें
-          प्रोफ़ाइल
-          बी
-          सावधानियां
-          एजुकेशन
-          रक्त
-          आकर
-          परस्पर
-          पेड़
-          महान
-          लो
-          रहिए
-          ग्रहों
-          अदालत
-          बातचीत
-          गणतंत्र
-          प्रौद्योगिकी
-          उम्मीदवार
-          सौ
-          बेटा
-          उनको
-          टी
-          किसने
-          जिलों
-          होंगी
-          कीजिए
-          प्लान
-          बनाएँ
-          मान
-          सचिन
-          तेरी
-          फैसले
-          आएंगे
-          मारे
-          पाएंगे
-          आयु
-          लाखों
-          परियोजना
-          निर्माता
-          आरक्षण
-          फसल
-          स्वस्थ
-          सफाई
-          सम्बन्ध
-          प्रमाण
-          सर्वश्रेष्ठ
-          जन
-          खरीदने
-          दिये
-          बचाने
-          चोपड़ा
-          मजा
-          गुरुवार
-          मंच
-          समाधान
-          होनी
-          लाने
-          बाइक
-          मेकअप
-          लालू
-          पाए
-          मीटर
-          कल्याण
-          सत्ता
-          न्यायालय
-          सामना
-          गाँव
-          विक्रेता
-          समुद्र
-          दृष्टि
-          तस्वीरों
-          रखी
-          काला
-          वाहन
-          रेखा
-          वोटिंग
-          दिमाग
-          वरिष्ठ
-          निकाला
-          गाजीपुर
-          लगाए
-          बनाये
-          सदस्यों
-          सुख
-          संयोजन
-          जनरल
-          सेंसर
-          सीधे
-          संस्थान
-          न्यूज
-          एस
-          किस्मत
-          सदस्यता
-          योगदान
-          संस्था
-          सम्मेलन
-          विशाल
-          पृथ्वी
-          पढ़ाई
-          निवासी
-          सरल
-          कुंडली
-          खतरनाक
-          पेपर
-          सुनिश्चित
-          थोक
-          मध्यप्रदेश
-          देखना
-          सीधी
-          दूरी
-          प्राप्ति
-          सत्र
-          बचपन
-          गरीब
-          दम
-          प्रदर्शित
-          लक्ष्मी
-          पैकेज
-          निकला
-          अक्टूबर
-          विरोधी
-          अवैध
-          बाप
-          असली
-          लगाना
-          सार्वजनिक
-          पत्थर
-          प्राचीन
-          संस्कार
-          सालों
-          धारा
-          कॉल
-          आधुनिक
-          उसको
-          धरती
-          हादसे
-          ग्रहण
-          गुप्ता
-          अधिनियम
-          समस्याओं
-          लंबी
-          पारी
-          दबाव
-          आय
-          पाठ
-          नवंबर
-          पाठक
-          पर्व
-          खाद्य
-          बनाएं
-          चिंता
-          मचा
-          अंतर्गत
-          नुस्खे
-          सपने
-          तेरे
-          हनुमान
-          व्यवहार
-          मिशन
-          श्रद्धा
-          खेद
-          जिन्हें
-          मऊ
-          भजन
-          जंग
-          रेड
-          निम्न
-          करेंगी
-          इनका
-          भरी
-          जिनके
-          सक्रिय
-          खुले
-          हाँ
-          गले
-          स्कोर
-          मंगल
-          संघर्ष
-          जमकर
-          आरतियां
-          आमंत्रित
-          धन्यवाद
-          कहने
-          वरुण
-          कमजोर
-          तिमाही
-          पुराना
-          भाषाओं
-          मिलाकर
-          रोगों
-          लिखित
-          कांड
-          निश्चित
-          श्रद्धांजलि
-          सर
-          बिल्कुल
-          आउट
-          संकेत
-          लिपस्टिक
-          शहरों
-          नियुक्ति
-          शुरु
-          लगने
-          सर्वाधिक
-          अंतर्राष्ट्रीय
-          आएगा
-          फीचर्स
-          रास्ते
-          बरामद
-          फ़िल्म
-          मामलों
-          संपादित
-          खुशी
-          तमिलनाडु
-          बैडमिंटन
-          पर्यटन
-          एप
-          करा
-          ग्राहकों
-          आना
-          रीडर्स
-          नारी
-          जम्मू
-          आराम
-          मूवी
-          हाईकोर्ट
-          गति
-          छात्रा
-          दलित
-          दोस्ती
-          दुकान
-          रिश्ते
-          जालंधर
-          अकाउंट
-          मेल
-          आस्था
-          निधन
-          चुनौती
-          मुलाकात
-          चेहरा
-          कक्षा
-          अंग
-          सिनेमा
-          जानो
-          सिलेक्ट
-          गृह
-          मेष
-          चीज
-          सिस्टम
-          बटन
-          हजारों
-          दरअसल
-          क्रिकेटर
-          कैसी
-          गर्लफ्रेंड
-          लगेगा
-          फाइनल
-          भरा
-          बीज
-          फीसद
-          आवास
-          मुझसे
-          जॉली
-          नींबू
-          रास्ता
-          सितंबर
-          किरदार
-          हवाई
-          अजीब
-          जगत
-          एटीएम
-          प्रधान
-          मिट्टी
-          लगाकर
-          व्रत
-          निर्मित
-          वैज्ञानिक
-          सतना
-          तोड़
-          जन्मदिन
-          रोशन
-          बैटरी
-          मै
-          डाटा
-          मजबूर
-          संग्रह
-          देगी
-          चक्कर
-          तलाश
-          किलोमीटर
-          प्रत्याशी
-          दूसरों
-          हृदय
-          इंटरव्यू
-          हीरो
-          लागत
-          शतक
-          मानसिक
-          यूनिवर्सिटी
-          फीट
-          सारा
-          प्रकृति
-          जिनमें
-          अश्लील
-          नमक
-          विशिष्ट
-          दास
-          बैग
-          कीजिये
-          तिवारी
-          कमेंट
-          उपस्थित
-          बैठ
-          आपूर्तिकर्ताओं
-          संबोधित
-          साधना
-          डाइट
-          अनुरोध
-          कमाल
-          सागर
-          नेटवर्क
-          उम्मीदवारों
-          प्रसव
-          समस्त
-          योग्य
-          यौन
-          ऋतिक
-          रूपये
-          भ्रष्टाचार
-          सर्विस
-          वार
-          आसपास
-          मुरैना
-          बहू
-          लकड़ी
-          ऊना
-          सरसों
-          कवि
-          जोड़ा
-          दाम
-          प्लास्टिक
-          टाइम
-          इंजीनियर
-          गाय
-          उल्लंघन
-          रसोई
-          इच्छा
-          अगली
-          बढ़ती
-          उठाया
-          दुष्प्रभावों
-          हिट
-          अमर
-          हैदराबाद
-          भक्त
-          पत्रकार
-          अस्वीकरण
-          मेहता
-          किलो
-          मुकाबला
-          डिक्शनरी
-          जरुरत
-          प्रेमी
-          आलिया
-          दवाएं
-          नोटिस
-          ट्रक
-          विटामिन
-          प्रिंट
-          खा
-          चीजें
-          गायत्री
-          नौ
-          जाओ
-          लड़कियां
-          परन्तु
-          नोटों
-          रचना
-          कांगड़ा
-          कोरिया
-          जाएँ
-          प्रतियोगिता
-          कैमरे
-          पड़ेगा
-          वित्तीय
-          बीमारियों
-          आतंकियों
-          प्रेस
-          गईं
-          साइकिल
-          मान्यता
-          नागरिक
-          गणेश
-          सुनने
-          रहीं
-          ब्लॉक
-          मनोरंजन
-          अपील
-          लेता
-          अवतार
-          साहब
-          फिटनेस
-          जबलपुर
-          गर्भवती
-          सीरियल
-          गुण
-          चलाने
-          छुट्टी
-          खोल
-          काली
-          बच्ची
-          ज्योतिष
-          हादसा
-          तमाम
-          नामक
-          पांचवें
-          निदान
-          अमृतसर
-          आएगी
-          लगेगी
-          अनुसंधान
-          सीन
-          बल्लेबाज
-          परंपरा
-          तारीख
-          मारा
-          हुईं
-          विमान
-          उनमें
-          क्लब
-          ताकत
-          यूं
-          मैने
-          किसे
-          करंट
-          भिंड
-          मुँह
-          बुरी
-          सावधान
-          नेपाल
-          हिंसा
-          प्रोग्राम
-          नकली
-          खड़ी
-          आजादी
-          रद्द
-          पदार्थ
-          फ़रवरी
-          रामजस
-          कैद
-          पापा
-          ड्रोन
-          अनुमान
-          तीसरा
-          पढ़िए
-          मानते
-          मारने
-          कार्यों
-          जायेंगे
-          गठन
-          संक्रमण
-          ग्राहक
-          आपूर्तिकर्ता
-          यात्रियों
-          चेतावनी
-          फ़ैशन
-          व्यक्त
-          पैरों
-          नवीनतम
-          जिम्मेदारी
-          चर्चित
-          कलेक्टर
-          जितना
-          टाइम्स
-          संचालन
-          बंदरगाह
-          मुहूर्त
-          विस्तृत
-          लेंगे
-          जोड़ी
-          साइड
-          कान
-          जीतने
-          घटनाएं
-          हजारीबाग
-          भले
-          कोलकाता
-          बम
-          बेगूसराय
-          अर्थव्यवस्था
-          टाटा
-          प्रभावी
-          हिसाब
-          संसार
-          जेटली
-          घरेलु
-          पाई
-          चैट
-          मरीज
-          लिमिटेड
-          सितारों
-          साथी
-          वार्ता
-          संकट
-          सहयोगी
-          नेशनल
-          संसाधन
-          प्रकाशन
-          रफ्तार
-          बदलने
-          कैरियर
-          श्रीकृष्ण
-          बर्थडे
-          किशोर
-          छुटकारा
-          अररिया
-          राह
-          आएंगी
-          बेटियां
-          दीदी
-          बेटियों
-          देखिये
-          मांगा
-          पीठ
-          निदेशक
-          मजाक
-          लांच
-          वास्तु
-          वर्मा
-          गर्ल
-          जोखिम
-          सम्मानित
-          वर्षीय
-          भोजपुर
-          मुक्ति
-          पकड़ा
-          मीन
-          ऐतिहासिक
-          स्वतंत्रता
-          दमन
-          कलम
-          अंश
-          करीना
-          विचारों
-          प्रभु
-          वितरण
-          रजिस्टर
-          वेब
-          आँखों
-          स्नान
-          फ़ोन
-          कोटेशन
-          मिश्रा
-          समुदाय
-          कुर्सी
-          कोटा
-          दोपहर
-          फेल
-          धमाका
-          सपनों
-          माल
-          बदले
-          बढ़ने
-          शाहिद
-          पदक
-          कहता
-          भक्तों
-          बिल
-          पार्क
-          कारणों
-          लगते
-          देखी
-          शशिकला
-          प्रोफाइल
-          सुपरहिट
-          मारी
-          गायब
-          कौशल
-          मकान
-          मंडल
-          दोबारा
-          मेडिकल
-          भारती
-          हट
-          कलाकार
-          भक्ति
-          उज्जैन
-          भूकंप
-          यात्री
-          चीजों
-          धारण
-          गिरावट
-          गणित
-          आपत्तिजनक
-          लिखी
-          ज्यादातर
-          क्रीम
-          धवन
-          तारीफ
-          अंडमान
-          पानीपत
-          बीवी
-          वशीकरण
-          कार्यक्रमों
-          मालिक
-          तीनों
-          पीड़ित
-          निकालने
-          मौजूदा
-          लड़का
-          दीवार
-          व्यापक
-          मासिक
-          प्राथमिक
-          माहौल
-          अर्जुन
-          चुनावों
-          मुद्रा
-          फ्लॉप
-          अनिल
-          मुकाबले
-          परमाणु
-          बचाव
-          किंग
-          लगाएं
-          हॉलीवुड
-          शोध
-          किनारे
-          तंत्र
-          ब्यूटी
-          ड्रेस
-          काट
-          बढ़ाएं
-          दान
-          अशोक
-          भाषण
-          लाया
-          पाते
-          बच्चन
-          दीपक
-          चौहान
-          झलक
-          निकोबार
-          ग्रुप
-          टीचर
-          स्मार्ट
-          बोलने
-          रे
-          स्वरूप
-          हुये
-          लुधियाना
-          करोड
-          मार्केट
-          बचा
-          संपादक
-          दिख
-          जानिये
-          प्रभावशीलता
-          आगरा
-          सवार
-          चाहिये
-          लाइक
-          अकेले
-          धूम
-          आत्मा
-          महाभारत
-          कैश
-          बधाई
-          योजनाओं
-          कमर
-          साइंस
-          शर्ते
-          गैर
-          रायपुर
-          दुल्हन
-          मणिपुर
-          सत्य
-          बोलीं
-          निर्भर
-          नायक
-          चक्र
-          कहानियां
-          प्रोजेक्ट
-          एजेंसी
-          चारों
-          मुद्दा
-          लॉगिन
-          इनकार
-          रूम
-          टेक
-          अश्विन
-          परिसर
-          तापमान
-          पहनने
-          थाने
-          सोना
-          हरी
-          डालने
-          डेट
-          ब्रांड
-          वीर्य
-          पैसों
-          वकील
-          आर
-          चमत्कारी
-          सेवाएं
-          खरीद
-          हिंदुस्तान
-          दिलचस्प
-          अन्दर
-          नोकिया
-          सास
-          लोकसभा
-          बीएमसी
-          उपयोगी
-          नाक
-          विधान
-          सहारा
-          गेम
-          फीचर
-          प्रदूषण
-          साप्ताहिक
-          रूस
-          ऋषि
-          लक्षद्वीप
-          जूते
-          मर
-          बुरा
-          सुना
-          संचालित
-          बनता
-          ऑटो
-          शॉपिंग
-          देवरिया
-          लड़कों
-          इंजन
-          छोड़कर
-          ऐश्वर्या
-          मर्डर
-          शिशु
-          पेंशन
-          रोमिंग
-          गरम
-          मांगी
-          ठाकुर
-          मुख
-          निकले
-          दिखने
-          किसके
-          रैंकिंग
-          खो
-          पुल
-          अनिवार्य
-          सहारनपुर
-          वारदात
-          बराबर
-          अंतर
-          वायु
-          हालात
-          यूजर्स
-          खेत
-          मित्र
-          विशेषज्ञ
-          एशिया
-          खेलने
-          कार्यकर्ताओं
-          क्षेत्रीय
-          टेलीविजन
-          सेल्फी
-          सुनकर
-          भरोसा
-          हंगामा
-          आधी
-          तथ्य
-          उर्दू
-          VOICELEAF_ASSETS_HINDI_WORDS_TXT
 
           cat > test/widget_test.dart <<'VOICELEAF_TEST_WIDGET_TEST_DART'
           // Tests for the Hindi work that needs no phone: the legacy-font table
@@ -9364,6 +7549,64 @@ jobs:
               expect(Extractors.scriptName('korean'), 'Korean');
             });
 
+            test('a page read by Tesseract keeps the word breaks it got right', () {
+              // Tesseract put the matra back where it belongs and kept two real words
+              // apart. The ML Kit word-list join exists to put back a word ML Kit broke;
+              // on a reading that is already right it must not be run at all, or a real
+              // pair of words could be welded into one that was never written.
+              // a vowel sign can never start a word, so a space in front of one is an
+              // artifact and the sign goes back onto its letter
+              expect(Extractors.cleanTesseract('क ी'), 'की');
+              // a space after a vowel sign is a real word boundary - "की", "को", "में"
+              // all end in one - so a Tesseract reading is never joined across it by a
+              // word list. That join is ML Kit's repair, and ML Kit is not this reader.
+              expect(Extractors.cleanTesseract('पु स्तक'), 'पु स्तक');
+              expect(Extractors.cleanTesseract('राम घर'), 'राम घर');
+              expect(Extractors.cleanTesseract('राम घर'), 'राम घर');
+              // a halant can never end a word, and that repair holds for any reading
+              expect(Extractors.cleanTesseract('राम् '), 'राम ');
+            });
+
+            test('a book remembers the file and the first page it was read from', () {
+              final b = Book(
+                id: 'b1',
+                title: 'एक',
+                pages: <String>['x'],
+                sourcePath: '/tmp/some book.pdf',
+                sourceFirstPage: 5,
+              );
+              final back = Book.fromJson(jsonDecode(jsonEncode(b.toJson())));
+              expect(back.sourcePath, '/tmp/some book.pdf');
+              expect(back.sourceFirstPage, 5);
+              // a book made by an older build has neither, and must still open
+              final old = Book.fromJson(<String, dynamic>{
+                'id': 'b2',
+                'title': 'दो',
+                'pages': <String>['y'],
+              });
+              expect(old.sourcePath, '');
+              expect(old.sourceFirstPage, 1);
+            });
+
+            test('a book that is still being read is found, and then it is not', () {
+              final book = Book(id: 'live1', title: 'तीन', pages: List<String>.filled(3, ''));
+              final live = LiveBook(book, 3)..register();
+              expect(LiveBook.of('live1'), same(live));
+              expect(live.complete, isFalse);
+              // a page arrives: the count follows, and the player is told
+              var told = 0;
+              live.ready.addListener(() => told++);
+              book.pages[0] = 'पहला';
+              live.ready.value = 1;
+              expect(told, 1);
+              expect(live.ready.value, 1);
+              // the last page: the book is finished and leaves the open list, so nothing
+              // can save it as half a book again
+              live.finish();
+              expect(live.complete, isTrue);
+              expect(LiveBook.of('live1'), isNull);
+            });
+
           }
           VOICELEAF_TEST_WIDGET_TEST_DART
 
@@ -9592,17 +7835,25 @@ jobs:
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
           import android.util.Log
+          import com.googlecode.tesseract.android.TessBaseAPI
           import com.ryanheise.audioservice.AudioServiceActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
           import java.io.File
+          import java.util.concurrent.Executors
 
           /**
            * The only Android-side work Shravix needs: take a file that was opened from
            * another app ("Open with" / "Share") and hand its path to Flutter through
            * shared preferences, where the app picks it up as a pending file.
            *
-           * Text recognition, page drawing and speech all live in Flutter plugins, so
-           * there is no method channel here.
+           * Text recognition for Latin, Chinese, Japanese and Korean, page drawing and
+           * speech all live in Flutter plugins. Devanagari is the exception: it is read
+           * by Tesseract, which keeps the Hindi vowel signs in place, and Tesseract has
+           * no Flutter plugin here, so it is reached through a method channel below.
            *
            * The class extends audio_service's activity rather than FlutterActivity so the
            * lock-screen and notification controls share this app's Flutter engine.
@@ -9767,6 +8018,129 @@ jobs:
                   }
                   return uri.lastPathSegment
               }
+              // ---- Tesseract: the Hindi reader that keeps the vowel signs ----
+              //
+              // ML Kit is quick, but it drops and moves Hindi matras and a word with a
+              // moved matra is a different word. Tesseract reads Devanagari with the
+              // marks in place, so a Devanagari page is read here and ML Kit keeps the
+              // other scripts. One engine is kept alive between pages: loading the model
+              // costs more than reading a short page.
+
+              private var tess: TessBaseAPI? = null
+              private var tessModel = ""
+              private val tessWork = Executors.newSingleThreadExecutor()
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "shravix/tesseract")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "read" -> {
+                                  val path = call.argument<String>("path")
+                                  val model = call.argument<String>("model") ?: "fast"
+                                  if (path == null || path.isEmpty()) {
+                                      result.error("tesseract", "no picture was given", null)
+                                      return@setMethodCallHandler
+                                  }
+                                  val main = Handler(Looper.getMainLooper())
+                                  // Reading a page takes seconds, so it never runs on the
+                                  // thread that draws the screen.
+                                  tessWork.execute {
+                                      try {
+                                          val started = System.currentTimeMillis()
+                                          val api = engineFor(model)
+                                          api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
+                                          api.setImage(File(path))
+                                          val text = api.getUTF8Text() ?: ""
+                                          val confidence = api.meanConfidence()
+                                          val words = api.wordConfidences()?.size ?: 0
+                                          val ms = System.currentTimeMillis() - started
+                                          main.post {
+                                              result.success(
+                                                  mapOf(
+                                                      "text" to text,
+                                                      "confidence" to confidence,
+                                                      "words" to words,
+                                                      "ms" to ms
+                                                  )
+                                              )
+                                          }
+                                      } catch (t: Throwable) {
+                                          // This also covers a phone where the native
+                                          // library cannot be loaded at all: the page is
+                                          // then read by ML Kit instead of failing.
+                                          main.post {
+                                              result.error("tesseract", t.message ?: t.toString(), null)
+                                          }
+                                      }
+                                  }
+                              }
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+
+              /** The engine for one model, kept alive between pages. */
+              @Synchronized
+              private fun engineFor(model: String): TessBaseAPI {
+                  val dataPath = modelDir(model)
+                  val have = tess
+                  if (have != null && tessModel == model) return have
+                  try {
+                      have?.recycle()
+                  } catch (t: Throwable) {
+                  }
+                  tess = null
+                  val api = TessBaseAPI()
+                  if (!api.init(dataPath, "hin")) {
+                      try {
+                          api.recycle()
+                      } catch (t: Throwable) {
+                      }
+                      throw IllegalStateException("the Hindi model could not be loaded from $dataPath")
+                  }
+                  tess = api
+                  tessModel = model
+                  return api
+              }
+
+              /**
+               * A model has to sit in a folder called tessdata inside an app-private
+               * folder, so each model gets one of its own: the small one for ordinary
+               * pages and the large one for a page he asks for again. It is copied out
+               * of the APK the first time it is used and never again after that.
+               */
+              @Synchronized
+              private fun modelDir(model: String): String {
+                  val best = model == "best"
+                  val root = File(filesDir, if (best) "tessdata_best" else "tessdata_fast")
+                  val dir = File(root, "tessdata")
+                  val target = File(dir, "hin.traineddata")
+                  if (!target.exists() || target.length() < 100000L) {
+                      dir.mkdirs()
+                      val asset = if (best) "tessdata/hin_best.traineddata" else "tessdata/hin_fast.traineddata"
+                      assets.open(asset).use { input ->
+                          target.outputStream().use { output -> input.copyTo(output) }
+                      }
+                  }
+                  return root.absolutePath
+              }
+
+              override fun onDestroy() {
+                  synchronized(this) {
+                      try {
+                          tess?.recycle()
+                      } catch (t: Throwable) {
+                      }
+                      tess = null
+                      tessModel = ""
+                  }
+                  try {
+                      tessWork.shutdown()
+                  } catch (t: Throwable) {
+                  }
+                  super.onDestroy()
+              }
           }
           VOICELEAF_TOOL_ANDROID_MAINACTIVITY_KT
 
@@ -9926,7 +8300,18 @@ jobs:
               source = "../.."
           }
 
+          // Tesseract4Android is published on JitPack, not on Maven Central, so the
+          // repository it lives in is named here. It is the engine that reads Hindi
+          // without moving the vowel signs; ML Kit keeps the other scripts.
+          repositories {
+              maven { url = uri("https://jitpack.io") }
+          }
+
           dependencies {
+              // The multi-threaded build: one page is read at a time, on a phone with
+              // four or more cores, and it is several times faster than the plain one.
+              implementation("cz.adaptech.tesseract4android:tesseract4android-openmp:4.9.0")
+
               implementation("com.google.android.gms:play-services-mlkit-text-recognition-chinese:16.0.2")
               implementation("com.google.android.gms:play-services-mlkit-text-recognition-japanese:16.0.2")
               implementation("com.google.android.gms:play-services-mlkit-text-recognition-korean:16.0.2")
@@ -11227,9 +9612,12 @@ jobs:
       # (tesseract-ocr/langdata_lstm), released under the Apache License 2.0.
       # The commit is pinned because the licence file itself only appeared in
       # that repository later; this commit carries both the list and the
-      # licence. The share-alike list that used to be merged in here is gone,
-      # and so is every word that came only from it, in the built-in fallback
-      # above as well.
+      # licence. The share-alike list that used to be merged in here is gone.
+      #
+      # The list is built here and nowhere else: there is no smaller copy in
+      # this file any more. A download that fails, or that comes back with too
+      # few words, stops the run instead of shipping a list too small to put a
+      # split Hindi word back together.
       - name: Build the full Hindi word list
         run: |
           # The licence travels with the list, inside the app as well.
@@ -11248,10 +9636,10 @@ jobs:
           VOICELEAF_WORDLIST_LICENSE
           W=/tmp/voiceleaf-words
           mkdir -p "$W"
-          curl -fsSL --max-time 30 --retry 2 --retry-delay 1 -o "$W/hin.wordlist" \
+          curl -fsSL --max-time 60 --retry 3 --retry-delay 2 -o "$W/hin.wordlist" \
             "https://raw.githubusercontent.com/tesseract-ocr/langdata_lstm/1059e8940f1eee7b0f19ce32ac53a0a33481f2e8/hin/hin.wordlist" || {
-            echo "::warning title=Hindi word list::the download failed, so the smaller built-in list stays"
-            exit 0
+            echo "::error title=Hindi word list::the download failed, so the run stops here rather than shipping a list too small to repair a split word"
+            exit 1
           }
           python3 - "$W" <<'VOICELEAF_WORDS'
           import pathlib, re, sys
@@ -11274,13 +9662,11 @@ jobs:
                   and ord(w[0]) not in MARK
                   and not any(ord(c) in DIGIT for c in w)]
 
-          target = pathlib.Path('assets/hindi_words.txt')
-          have = len([l for l in target.read_text(encoding='utf-8').splitlines() if l.strip()])
           if len(keep) < 10000:
-              print('::warning title=Hindi word list::only %d words came back, so the built-in %d stay' % (len(keep), have))
-              sys.exit(0)
-          target.write_text('\n'.join(keep) + '\n', encoding='utf-8')
-          print('::notice title=Hindi word list::using the downloaded list, %d words (built-in fallback was %d)' % (len(keep), have))
+              print('::error title=Hindi word list::only %d words came back, so the run stops here rather than shipping a list too small to repair a split word' % len(keep))
+              sys.exit(1)
+          pathlib.Path('assets/hindi_words.txt').write_text('\n'.join(keep) + '\n', encoding='utf-8')
+          print('::notice title=Hindi word list::%d words' % len(keep))
           VOICELEAF_WORDS
 
       # The release key is not in this repository and never will be again: a key
@@ -11346,6 +9732,35 @@ jobs:
           org.gradle.internal.repository.max.retries=8
           org.gradle.internal.repository.initial.backoff=500
           GRADLEPROPS
+      # Tesseract reads Hindi without moving the vowel signs, and it needs a
+      # model file to do it. Neither model is kept in this workflow: both are
+      # fetched here, the small one for ordinary pages and the large one for a
+      # page he asks to have read again. Both are Apache-2.0, from the
+      # Tesseract project, and the licence travels with them in the app.
+      - name: Fetch the Hindi Tesseract models
+        run: |
+          set -e
+          D=android/app/src/main/assets/tessdata
+          mkdir -p "$D"
+          get() {
+            curl -fsSL --max-time 180 --retry 3 --retry-delay 2 -o "$2" "$1"
+          }
+          get "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/hin.traineddata" "$D/hin_fast.traineddata"
+          get "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/hin.traineddata" "$D/hin_best.traineddata"
+          FAST=$(wc -c < "$D/hin_fast.traineddata")
+          BEST=$(wc -c < "$D/hin_best.traineddata")
+          echo "::notice title=Tesseract models::small $FAST bytes, large $BEST bytes"
+          # A model that came back short would leave the app unable to read
+          # Hindi at all while the build still looked fine, so a wrong size
+          # stops the run here instead.
+          if [ "$FAST" -lt 1000000 ] || [ "$FAST" -gt 1400000 ]; then
+            echo "::error title=Tesseract models::the small model is $FAST bytes, which is not the model"
+            exit 1
+          fi
+          if [ "$BEST" -lt 11000000 ] || [ "$BEST" -gt 13000000 ]; then
+            echo "::error title=Tesseract models::the large model is $BEST bytes, which is not the model"
+            exit 1
+          fi
 
       - name: Drop the files this change replaces
         run: |
