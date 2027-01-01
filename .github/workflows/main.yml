@@ -641,6 +641,12 @@ jobs:
                 final pages = await Extractors.pdf(path, ocr, range[0], range[1],
                     (d, t, c, k) => st(_pageNote(d, t, c, k), speak: true),
                     pageNumbers: range[2] == 1, kindsOut: kinds);
+                // A phone that cannot read pictures at all must say so: a book that
+                // quietly comes back half empty is worse than a book that is late.
+                if (Extractors.lastOcrProblem.isNotEmpty) {
+                  await reportProblem(Extractors.lastOcrProblem);
+                  Extractors.lastOcrProblem = '';
+                }
                 return Extracted(title, pages, kinds: kinds);
               });
             }
@@ -857,6 +863,10 @@ jobs:
                       final pages = await Extractors.pdf(first, ocr, range[0], range[1],
                           (d, t, c, k) => st(_pageNote(d, t, c, k), speak: true),
                           pageNumbers: range[2] == 1, kindsOut: kinds);
+                      if (Extractors.lastOcrProblem.isNotEmpty) {
+                        await reportProblem(Extractors.lastOcrProblem);
+                        Extractors.lastOcrProblem = '';
+                      }
                       return Extracted(_baseName(first), pages, kinds: kinds);
                     });
                   case 'docx':
@@ -1543,6 +1553,32 @@ jobs:
             /// Which recogniser read the last page, in words the reader can hear.
             static String lastScript = '';
 
+            /// Why the last picture read failed, when it failed. Empty when the reader
+            /// simply found nothing on the page: a blank page is not an error.
+            static String lastOcrError = '';
+
+            /// What the reader should be told when pictures could not be read at all.
+            /// Set while a book is processed, and spoken once by the caller.
+            static String lastOcrProblem = '';
+
+            /// The failure in plain words. A model that is not on the phone yet is the
+            /// one case where the reader can do something about it.
+            static String _ocrProblemLine(String e) {
+              final s = e.toLowerCase();
+              if (s.contains('download') ||
+                  s.contains('model') ||
+                  s.contains('not found') ||
+                  s.contains('not_found') ||
+                  s.contains('unavailable') ||
+                  s.contains('network') ||
+                  s.contains('play services') ||
+                  s.contains('mlkit')) {
+                return 'The Hindi text reader is not on this phone yet. '
+                    'Connect to the internet once so it can download, then open this book again.';
+              }
+              return 'This phone could not read the pages as pictures, so some pages may be missing.';
+            }
+
             /// Reads one image on the phone with Google ML Kit (offline).
             /// mode: auto | latin | devanagari | chinese | japanese | korean
             ///
@@ -1560,8 +1596,11 @@ jobs:
                   rec = TextRecognizer(script: _script(m));
                   final t = await rec.processImage(InputImage.fromFile(f));
                   return cleanHindiWords(_orderedText(t));
-                } catch (_) {
-                  // A script model that is not installed must not kill the page.
+                } catch (e) {
+                  // A script model that is not installed must not kill the page, but the
+                  // reason is kept: a model that never downloaded is something the reader
+                  // can fix, and he has to be told.
+                  lastOcrError = e.toString();
                   return '';
                 } finally {
                   try {
@@ -2004,70 +2043,86 @@ jobs:
             static Future<List<String>> pdf(String path, String mode, int from, int to,
                 void Function(int done, int total, int chars, int kind) onProgress,
                 {bool pageNumbers = false, List<int>? kindsOut}) async {
-              var whole = await _fileText(path);
+              final whole = await _fileText(path);
 
               // A legacy font PDF carries Devanagari in Latin slots: the letters look
-              // wrong but the words are all there, so they only need turning back.
-              if (!whole.startsWith('ERR') && whole.trim().length > 80 &&
-                  !whole.contains('\u0000') && isLegacyHindiText(whole)) {
-                final turned = legacyToUnicode(whole);
-                if (devanagariShare(turned) <= 0.50) {
-                  // the table did not turn this page into Devanagari: never pass the
-                  // raw Latin codes on, let the picture be read instead
-                  whole = 'ERR SHARE';
-                } else {
+              // wrong but the words are all there, so they only need turning back. The
+              // table is tried on the whole document first, because a document is set in
+              // one font: when it fits, every page of it is exact and none of it needs a
+              // picture read.
+              var converted = false;
+              var text = whole;
+              if (!text.startsWith('ERR') &&
+                  text.trim().length > 80 &&
+                  !text.contains('\u0000') &&
+                  isLegacyHindiText(text)) {
+                final turned = legacyToUnicode(text);
+                if (devanagariShare(turned) > 0.50) {
                   final cleaned = cleanHindiWords(turned);
                   if (brokenHindiShare(cleaned) <= 0.06) {
-                    whole = cleaned;
-                  } else {
-                    // The table did not fit this font. The page is drawn and read from
-                    // its picture by ML Kit instead, which sees the real letter shapes.
-                    whole = 'ERR TABLE';
+                    text = cleaned;
+                    converted = true;
                   }
                 }
-              }
-
-              // last line of defence: a legacy page must not go out as Latin letters
-              if (!whole.startsWith('ERR') &&
-                  whole.length > 200 &&
-                  latinShare(whole) > 0.60 &&
-                  isLegacyHindiText(whole)) {
-                whole = 'ERR LATIN';
               }
 
               final total = to - from + 1;
               // What the file's own text layer holds, page by page. pdfium writes one
               // part per page, so a part is a page even when it is empty.
-              final layer = List<String>.filled(total, '');
-              // A short page of real words is still real text: a notice, a certificate,
-              // a form or a one-paragraph letter must be read from its own letters, not
-              // sent to OCR for being short. Only text that does not read like text at
-              // all - a few stray characters of junk - is thrown away.
-              final usable = !whole.startsWith('ERR') &&
-                  _readsLikeText(whole) &&
-                  !unnamedLettersBreakWords(whole);
-              if (usable) {
-                whole = tidyUnnamedLetters(whole);
-                final parts = whole.split(RegExp(r'\f'));
+              final raw = List<String>.filled(total, '');
+              if (!text.startsWith('ERR')) {
+                final parts = text.split(RegExp(r'\f'));
                 for (var i = 0; i < parts.length && i < total; i++) {
-                  layer[i] = cleanHindiWords(parts[i]).trim();
+                  raw[i] = parts[i];
                 }
               }
 
-              // A page the text layer gave nothing for is a picture of a page. That is
-              // also the sign that this file is mixed, so a nearly empty page next to a
-              // scan is read from its picture too, rather than going out with a running
-              // head and none of its words.
-              var mixed = !usable;
-              for (final s in layer) {
-                if (s.isEmpty) mixed = true;
-              }
+              // Every page is decided on its own, so one unreadable page in a book never
+              // drags the whole book to the picture reader: a page whose own letters are
+              // clean Unicode is taken from the file, and only a page that is empty, is
+              // junk, or is a legacy font the table cannot turn is drawn and read.
+              final layer = List<String>.filled(total, '');
               final picture = List<bool>.filled(total, false);
               for (var k = 0; k < total; k++) {
-                picture[k] = !usable ||
-                    layer[k].isEmpty ||
-                    unnamedLettersBreakWords(layer[k]) ||
-                    (mixed && _letters(layer[k]) < 40);
+                var page = raw[k];
+                var fromTable = false;
+                if (!converted && page.trim().length > 40 && isLegacyHindiText(page)) {
+                  // this page on its own is a legacy font: turn it, and only believe it
+                  // when the result is really Devanagari with words that hold together
+                  final turned = legacyToUnicode(page);
+                  if (devanagariShare(turned) > 0.50) {
+                    final cleaned = cleanHindiWords(turned);
+                    if (brokenHindiShare(cleaned) <= 0.06) {
+                      page = cleaned;
+                      fromTable = true;
+                    }
+                  }
+                }
+                final latinish = latinShare(page) > 0.40 && isLegacyHindiText(page);
+                // A short page of real words is still real text: a notice, a certificate,
+                // a form or a one-paragraph letter must be read from its own letters, not
+                // sent to OCR for being short. Only text that does not read like text at
+                // all - a few stray characters of junk, or Latin that is really a legacy
+                // font - is thrown away.
+                final ok = page.trim().isNotEmpty &&
+                    (fromTable ||
+                        (!latinish &&
+                            _readsLikeText(page) &&
+                            !unnamedLettersBreakWords(page)));
+                if (ok) {
+                  layer[k] = cleanHindiWords(tidyUnnamedLetters(page)).trim();
+                  picture[k] = layer[k].isEmpty;
+                } else {
+                  picture[k] = true;
+                }
+              }
+
+              // A nearly empty page next to a picture page is read from its picture too,
+              // rather than going out with a running head and none of its words.
+              if (picture.contains(true)) {
+                for (var k = 0; k < total; k++) {
+                  if (!picture[k] && _letters(layer[k]) < 40) picture[k] = true;
+                }
               }
 
               final out = List<String>.filled(total, '');
@@ -2080,6 +2135,8 @@ jobs:
               }
 
               if (picture.contains(true)) {
+                lastOcrError = '';
+                lastOcrProblem = '';
                 PdfDocument? doc;
                 Directory? tmp;
                 try {
@@ -2097,8 +2154,16 @@ jobs:
                       var text = '';
                       try {
                         text = await _ocrPage(doc, from + k, tmp.path, mode);
-                      } catch (_) {
+                      } catch (e) {
                         text = '';
+                        lastOcrError = e.toString();
+                      }
+                      // A page that gave nothing and a reader that failed are two
+                      // different things: the first is a blank page, the second is a
+                      // phone that cannot read pictures at all, and the reader has to
+                      // hear about the second one.
+                      if (text.isEmpty && lastOcrError.isNotEmpty && lastOcrProblem.isEmpty) {
+                        lastOcrProblem = _ocrProblemLine(lastOcrError);
                       }
                       // A page that already had some of its own text keeps it unless the
                       // picture read found more, so a thin page can never lose what the
