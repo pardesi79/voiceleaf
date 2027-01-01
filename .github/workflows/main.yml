@@ -246,6 +246,56 @@ jobs:
 
           typedef StatusFn = void Function(String message, {bool speak});
 
+          /// The app's own short announcements.
+          ///
+          /// One speech object for the whole app. The phone has a single speech engine,
+          /// and a second FlutterTts takes the engine's completion callbacks over from
+          /// the first, so a fresh object for every announcement can leave the reading
+          /// waiting for a callback that now goes somewhere else.
+          class Voice {
+            Voice._();
+            static FlutterTts? _v;
+
+            static Future<void> _prepare() async {
+              _v ??= FlutterTts();
+              await _v!.setLanguage('en-US');
+              await _v!.setSpeechRate(AppPrefs.I.dbl('rate', 0.5));
+            }
+
+            /// Speaks [line] if the app's own voice is on. In screen-reader mode the app
+            /// stays quiet, because TalkBack reads the screen itself.
+            static Future<void> say(String line) async {
+              if (!AppPrefs.I.flag('pageVoice')) return;
+              if (AppPrefs.I.flag('screenReaderText')) return;
+              await sayAlways(line);
+            }
+
+            /// Speaks [line] whatever the settings say. For something the reader has
+            /// just asked for, like the last problem read back from the menu.
+            static Future<void> sayAlways(String line) async {
+              try {
+                await _prepare();
+                await _v!.speak(line);
+              } catch (_) {}
+            }
+
+            static Future<void> stop() async {
+              try {
+                await _v?.stop();
+              } catch (_) {}
+            }
+          }
+
+          /// Says what went wrong and keeps it, so it can be asked for again from the
+          /// menu. A message that only flashes on the screen is no use to a blind
+          /// reader: every failure is spoken and stored.
+          Future<void> reportProblem(String line) async {
+            try {
+              await AppPrefs.I.setStr('lastProblem', line);
+            } catch (_) {}
+            await Voice.say(line);
+          }
+
           /// Speaks the camera guidance while he is still over the book. Short lines
           /// only: a long instruction is forgotten before the phone is in place.
           class _Guide {
@@ -389,6 +439,21 @@ jobs:
             bool includeNum = false;
 
             @override
+            void initState() {
+              super.initState();
+              // The page count is the gate the reader listens for: it says how big the
+              // book is and that OK starts the reading, so it is spoken and not only
+              // shown.
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (!mounted) return;
+                Voice.say(widget.total == 1
+                    ? 'This PDF has 1 page. Press OK to start reading.'
+                    : 'This PDF has ${widget.total} pages. Page 1 to page ${widget.total}. '
+                        'Press OK to start reading.');
+              });
+            }
+
+            @override
             void dispose() {
               from.dispose();
               to.dispose();
@@ -468,6 +533,28 @@ jobs:
 
           const _imageExt = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'};
 
+          const _knownExt = {
+            'pdf', 'epub', 'zip', 'docx', 'pptx', 'xlsx', 'txt',
+            'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif',
+          };
+
+          /// What a file is, from its own first bytes. A file shared from another app can
+          /// arrive named after an id with no extension at all (WhatsApp sends the
+          /// document's id), and a PDF taken for plain text would be read as a page of
+          /// noise, so the bytes decide when the name says nothing useful.
+          Future<String> _sniffExt(String path) async {
+            try {
+              final head = await File(path).openRead(0, 12).first;
+              bool at(int i, int v) => head.length > i && head[i] == v;
+              if (at(0, 0x25) && at(1, 0x50) && at(2, 0x44) && at(3, 0x46)) return 'pdf';
+              if (at(0, 0x50) && at(1, 0x4B)) return 'zip';
+              if (at(0, 0xFF) && at(1, 0xD8) && at(2, 0xFF)) return 'jpg';
+              if (at(0, 0x89) && at(1, 0x50) && at(2, 0x4E) && at(3, 0x47)) return 'png';
+              if (at(0, 0x52) && at(1, 0x49) && at(2, 0x46) && at(3, 0x46)) return 'webp';
+            } catch (_) {}
+            return '';
+          }
+
           /// What the reader hears while a PDF is worked through, page by page. Every
           /// page says what happened to it, so a page read from its picture and a page
           /// nothing could be read from are both heard instead of silently skipped.
@@ -491,21 +578,35 @@ jobs:
           Future<Book?> runCreateFromPath(BuildContext context, String path) async {
             final ocr = AppPrefs.I.ocr;
             final fileName = path.split('/').last;
-            final title = fileName.contains('.')
+            var title = fileName.contains('.')
                 ? fileName.substring(0, fileName.lastIndexOf('.'))
                 : fileName;
-            final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
+            var ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : '';
+            if (!_knownExt.contains(ext)) {
+              final sniffed = await _sniffExt(path);
+              if (sniffed.isNotEmpty) {
+                ext = sniffed;
+                if (title.isEmpty || title == 'opened_file') title = 'Opened file';
+              }
+            }
+            // A file opened from another app must announce itself at once: the screen
+            // changes and says nothing, and a reader who hears nothing cannot tell the
+            // file was taken at all.
+            await Voice.say('Opening $title.');
+            if (!context.mounted) return null;
             Future<Book?> process(Future<Extracted?> Function(StatusFn) job) async {
               final out = await Navigator.push<_Outcome>(
                   context, MaterialPageRoute(builder: (_) => ProcessingPage(job: job)));
               if (!context.mounted || out == null) return null;
               if (out.error != null) {
                 toast(context, 'Failed: ${out.error}');
+                await reportProblem('Could not read that file. ${out.error}');
                 return null;
               }
               final ex = out.ex;
               if (ex == null || ex.pages.isEmpty) {
                 toast(context, 'No readable text was found.');
+                await reportProblem('No readable text was found in that file.');
                 return null;
               }
               final b = Book(
@@ -523,8 +624,9 @@ jobs:
               int count;
               try {
                 count = await Extractors.pdfPageCount(path);
-              } catch (_) {
+              } catch (e) {
                 toast(context, 'Could not open this PDF.');
+                await reportProblem('Could not open this PDF. $e');
                 return null;
               }
               if (!context.mounted) return null;
@@ -565,6 +667,16 @@ jobs:
               }
               return all.first;
             }
+            // Nothing here can read a file it does not recognise, and reading one as
+            // plain text would put a page of noise into a book, so it is refused out
+            // loud instead.
+            const docs = {'docx', 'pptx', 'xlsx', 'txt'};
+            if (!docs.contains(ext)) {
+              await reportProblem(
+                  'That file could not be opened. Shravix reads PDF, EPUB, photos, '
+                  'DOCX, TXT, PPTX, XLSX and its own backup zips.');
+              return null;
+            }
             return process((st) async {
               st('Reading file...');
               List<String> pages = [];
@@ -591,12 +703,16 @@ jobs:
               if (out.error != null) {
                 toast(context,
                     out.error == 'cancelled' ? 'Creating audiobook cancelled.' : 'Failed: ${out.error}');
+                if (out.error != 'cancelled') {
+                  await reportProblem('Could not read that file. ${out.error}');
+                }
                 return null;
               }
               final ex = out.ex;
               if (ex == null) return null;
               if (ex.pages.isEmpty) {
                 toast(context, 'No readable text was found.');
+                await reportProblem('No readable text was found in that file.');
                 return null;
               }
               final b = Book(
@@ -697,7 +813,10 @@ jobs:
                     .pickFiles(type: FileType.any, allowMultiple: true);
                 if (r == null || r.files.isEmpty || !context.mounted) return null;
                 final paths = r.files.map((f) => f.path).whereType<String>().toList();
-                if (paths.isEmpty) return null;
+                if (paths.isEmpty) {
+                  await reportProblem('No file was chosen, or that file could not be read.');
+                  return null;
+                }
                 final first = paths.first;
                 final ext = first.split('.').last.toLowerCase();
 
@@ -718,11 +837,12 @@ jobs:
                     int count;
                     try {
                       count = await Extractors.pdfPageCount(first);
-                    } catch (_) {
+                    } catch (e) {
                       if (context.mounted) {
                         toast(context,
                             'Could not open this PDF (it may be password protected).');
                       }
+                      await reportProblem('Could not open this PDF. $e');
                       return null;
                     }
                     if (!context.mounted) return null;
@@ -2488,6 +2608,8 @@ jobs:
           VOICELEAF_LIB_EXTRACTORS_DART
 
           cat > lib/home_page.dart <<'VOICELEAF_LIB_HOME_PAGE_DART'
+          import 'dart:async';
+
           import 'package:flutter/material.dart';
           import 'package:flutter_tts/flutter_tts.dart';
           import 'app_prefs.dart';
@@ -2512,10 +2634,12 @@ jobs:
             State<HomePage> createState() => _HomePageState();
           }
 
-          class _HomePageState extends State<HomePage> {
+          class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             List<Book> books = [];
             String query = '';
             bool loading = true;
+            Timer? _fileWatch;
+            bool _openingFile = false;
 
             @override
             void initState() {
@@ -2530,7 +2654,58 @@ jobs:
                   if (mounted) runTutorial(context);
                 });
               }
+              // A file opened from another app can arrive at any time, not only when the
+              // app is started: Android hands it to the activity, the activity saves its
+              // path for the app, and if nobody looks at it again the app just comes to
+              // the front on its list and the file is lost. So the saved path is looked
+              // for whenever the app comes back to the front, and once a second while it
+              // is open. The check is a read of settings already in memory.
+              WidgetsBinding.instance.addObserver(this);
+              _fileWatch = Timer.periodic(const Duration(seconds: 1), (_) => _checkIncoming());
             }
+
+            @override
+            void dispose() {
+              _fileWatch?.cancel();
+              WidgetsBinding.instance.removeObserver(this);
+              super.dispose();
+            }
+
+            @override
+            void didChangeAppLifecycleState(AppLifecycleState state) {
+              if (state == AppLifecycleState.resumed) _checkIncoming();
+            }
+
+            /// Takes a file another app asked us to open, whenever it turns up.
+            Future<void> _checkIncoming() async {
+              if (_openingFile || !mounted) return;
+              String? path;
+              String? problem;
+              try {
+                // The path is written by the Android side, so the cached copy of the
+                // settings has to be re-read before it can be seen.
+                await AppPrefs.I.p.reload();
+                path = AppPrefs.I.str('pending_file');
+                problem = AppPrefs.I.str('pending_file_error');
+              } catch (_) {
+                return;
+              }
+              if (problem != null && problem.isNotEmpty) {
+                await AppPrefs.I.remove('pending_file_error');
+                await reportProblem('Could not open that file. $problem');
+                return;
+              }
+              if (path == null || path.isEmpty) return;
+              _openingFile = true;
+              try {
+                await AppPrefs.I.remove('pending_file');
+                if (!mounted) return;
+                await _openIncoming(path);
+              } finally {
+                _openingFile = false;
+              }
+            }
+
             /// A file handed to us by another app's "Open with".
             Future<void> _openIncoming(String path) async {
               final b = await runCreateFromPath(context, path);
@@ -2585,6 +2760,9 @@ jobs:
                 MenuEntry(Icons.photo_camera, 'Take Photo from Camera', () => _do('camera')),
                 MenuEntry(Icons.link, 'Read from web page link', () => _do('web')),
                 MenuEntry(Icons.content_paste, 'Read text', () => _do('text')),
+                if (AppPrefs.I.str('lastProblem') != null)
+                  MenuEntry(Icons.report_problem_outlined, 'Say the Last Problem Again',
+                      () => Voice.sayAlways(AppPrefs.I.str('lastProblem') ?? '')),
               ]);
             }
 
@@ -9045,34 +9223,114 @@ jobs:
 
               override fun onNewIntent(intent: Intent) {
                   super.onNewIntent(intent)
+                  // The activity keeps the newest intent, so a file opened while the app
+                  // is already running is not lost.
+                  setIntent(intent)
                   handleIntent(intent)
               }
 
               private fun handleIntent(intent: Intent?) {
                   if (intent == null) return
+                  // A file can arrive as intent.data, as an extra, or in the ClipData
+                  // that a share sheet fills in, and the sender decides which. All three
+                  // are looked at, because a file that is silently dropped here leaves
+                  // the app on its list with nothing to say.
                   val uri: Uri? = when (intent.action) {
-                      Intent.ACTION_VIEW -> intent.data
+                      Intent.ACTION_VIEW -> intent.data ?: intent.clipData?.getItemAt(0)?.uri
                       Intent.ACTION_SEND -> {
                           @Suppress("DEPRECATION")
-                          intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                          (intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri)
+                              ?: intent.clipData?.getItemAt(0)?.uri
                       }
                       else -> null
                   }
-                  if (uri == null) return
+                  if (uri == null) {
+                      saveProblem("the other app did not say which file to open")
+                      return
+                  }
                   try {
-                      val name = queryName(uri) ?: "opened_file"
+                      val name = fileName(uri)
                       val dir = File(cacheDir, "incoming")
                       dir.mkdirs()
                       val out = File(dir, name)
+                      var copied = 0L
+                      // The read grant on this URI lasts only while the intent is being
+                      // handled, so the copy happens here and now.
                       contentResolver.openInputStream(uri)?.use { input ->
-                          out.outputStream().use { output -> input.copyTo(output) }
+                          out.outputStream().use { output ->
+                              copied = input.copyTo(output)
+                          }
                       }
-                      getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
-                          .edit()
-                          .putString("flutter.pending_file", out.absolutePath)
-                          .apply()
+                      if (copied <= 0L) {
+                          saveProblem("the file was empty or could not be read")
+                          return
+                      }
+                      saveFile(out.absolutePath)
                   } catch (e: Exception) {
-                      // A file that cannot be taken must never stop the app from opening.
+                      // A file that cannot be taken must never stop the app from opening,
+                      // but it must not vanish either: the app says what happened.
+                      saveProblem(e.message ?: e.javaClass.simpleName)
+                  }
+              }
+
+              /** Hands the copied file to the app. */
+              private fun saveFile(path: String) {
+                  // commit, not apply: the app reads this the moment it starts, and the
+                  // write has to be on disk before that read.
+                  getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+                      .edit()
+                      .putString("flutter.pending_file", path)
+                      .remove("flutter.pending_file_error")
+                      .commit()
+              }
+
+              /** Records why no file could be taken, so the app can say it out loud. */
+              private fun saveProblem(reason: String) {
+                  getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+                      .edit()
+                      .putString("flutter.pending_file_error", reason)
+                      .commit()
+              }
+
+              /**
+               * A safe file name for the copy. The name a provider gives can be missing,
+               * can carry a slash, or can have no extension at all (WhatsApp sends the
+               * document's own id as the last path segment), so it is cleaned, and the
+               * type is taken from the provider when the name has no extension: a file
+               * called "1234" would otherwise be treated as plain text.
+               */
+              private fun fileName(uri: Uri): String {
+                  var name = (queryName(uri) ?: "opened_file").substringAfterLast('/')
+                  name = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                  if (name.isEmpty() || name == "_" || name == "." || name == "..") {
+                      name = "opened_file"
+                  }
+                  if (!name.contains('.')) {
+                      val ext = extensionFor(uri)
+                      if (ext.isNotEmpty()) name = "$name.$ext"
+                  }
+                  return name
+              }
+
+              private fun extensionFor(uri: Uri): String {
+                  val type = try {
+                      contentResolver.getType(uri)
+                  } catch (e: Exception) {
+                      null
+                  } ?: return ""
+                  return when {
+                      type == "application/pdf" -> "pdf"
+                      type == "application/epub+zip" -> "epub"
+                      type == "application/zip" -> "zip"
+                      type == "text/plain" -> "txt"
+                      type.contains("wordprocessingml") -> "docx"
+                      type.contains("presentationml") -> "pptx"
+                      type.contains("spreadsheetml") -> "xlsx"
+                      type == "image/jpeg" -> "jpg"
+                      type == "image/png" -> "png"
+                      type == "image/webp" -> "webp"
+                      type.startsWith("image/") -> type.substringAfter('/')
+                      else -> ""
                   }
               }
 
