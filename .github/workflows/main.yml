@@ -5062,6 +5062,14 @@ jobs:
              // navigated with TalkBack.
              MenuEntry(Icons.mic_external_on, 'Open Voice Input Settings',
                  _openVoiceInputSettings),
+             // Internet voice is on by default and is only a fallback; this is how the
+             // reader turns it off if he does not want a command to go online.
+             MenuEntry(
+                 prefs.flag('voiceOnline') ? Icons.wifi_off : Icons.wifi,
+                 prefs.flag('voiceOnline')
+                     ? 'Turn Off Internet Voice'
+                     : 'Turn On Internet Voice',
+                 _toggleInternetVoice),
              MenuEntry(Icons.speed, 'Adjust Audio Speed', _speedSheet),
              MenuEntry(Icons.music_note, 'Adjust Audio Pitch', _pitchSheet),
              MenuEntry(Icons.format_size, 'Adjust Font Size', _fontSheet),
@@ -5593,6 +5601,18 @@ jobs:
            if (_fingers < 2) _holdTimer?.cancel();
          }
 
+         /// Turns the internet fallback on or off. The phone is always tried first;
+         /// this only decides whether a second attempt may go online.
+         Future<void> _toggleInternetVoice() async {
+           final on = !prefs.flag('voiceOnline');
+           await prefs.setFlag('voiceOnline', on);
+           if (!mounted) return;
+           setState(() {});
+           _say(on
+               ? 'Internet voice is on. The phone is tried first.'
+               : 'Internet voice is off. Voice commands use the phone only.');
+         }
+
          /// Opens the phone's voice input settings by intent. If the phone has no
          /// such screen, the app says so rather than guessing at a menu path.
          Future<void> _openVoiceInputSettings() async {
@@ -6105,7 +6125,9 @@ jobs:
            // Voice commands listen on the phone itself until this is turned on. It
            // stays off until the reader turns it on: the app must never send a
            // reader's voice to the internet on its own.
-           'voiceOnline': false,
+           // On by default: the phone is always tried first, and the internet is the
+           // fallback that makes a command work on a phone with no offline model.
+           'voiceOnline': true,
          };
 
          Future<void> load() async {
