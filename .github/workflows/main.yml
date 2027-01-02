@@ -19,17 +19,17 @@ name: Build Voiceleaf APK
 
 on:
   push:
-    branches: [main, master]
+   branches: [main, master]
   workflow_dispatch:
 
 jobs:
   apk:
-    name: Build release APK
-    runs-on: ubuntu-latest
-    permissions:
+   name: Build release APK
+   runs-on: ubuntu-latest
+   permissions:
     contents: write
 
-    steps:
+   steps:
     - name: Get the repository
       uses: actions/checkout@v4
 
