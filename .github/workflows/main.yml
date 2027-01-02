@@ -1569,9 +1569,12 @@ jobs:
                 var t = '';
                 try {
                   final txt = await page.loadStructuredText(ensureLoaded: true);
-                  t = isLegacyHindiText(txt.fullText)
-                      ? txt.fullText
-                      : despaceGuessed(txt.fullText, txt.charRects);
+                  if (isLegacyHindiText(txt.fullText)) {
+                    t = txt.fullText;
+                  } else {
+                    final fixed = reorderDetachedMarks(txt.fullText, txt.charRects);
+                    t = despaceGuessed(fixed.$1, fixed.$2);
+                  }
                 } catch (_) {
                   t = '';
                 }
@@ -1796,6 +1799,85 @@ jobs:
           /// only when it split a word the list knows. Nothing is changed when the
           /// boxes and the text do not line up - a guess on top of a guess is worse
           /// than the text as it came.
+          /// Marks that are drawn on top of, or under, the vowel they follow: an
+          /// anusvara, a candrabindu, a visarga and the below-base matras. PDFium
+          /// hands the glyphs back in the order the page draws them, and some Hindi
+          /// PDFs draw these after the NEXT letter, so the text arrives as "अकं" for
+          /// "अंक" or "मल्ूयांकन" for "मूल्यांकन" before any of our code runs.
+          static const _drawnOnBase = '\u0901\u0902\u0903\u0941\u0942\u0943\u0944\u0962\u0963';
+
+          /// Every combining sign, which can never be the base a mark hangs on.
+          static const _combining = '\u0900\u0901\u0902\u0903\u093a\u093b\u093c\u093e'
+              '\u093f\u0940\u0941\u0942\u0943\u0944\u0945\u0946\u0947\u0948\u0949'
+              '\u094a\u094b\u094c\u094d\u094e\u094f\u0951\u0952\u0953\u0954\u0955'
+              '\u0956\u0957\u0962\u0963';
+
+          /// Puts a mark back on the letter it is drawn over, and only there: the
+          /// mark's centre has to sit inside that letter's box and outside the box of
+          /// the letter it currently follows, so a page that is already in the right
+          /// order is left exactly as it was. Text and boxes move together, because
+          /// the spacing repair that runs next reads them as pairs.
+          static (String, List<pdfrx.PdfRect>) reorderDetachedMarks(
+              String text, List<pdfrx.PdfRect> rects) {
+            if (text.isEmpty || text.length != rects.length) return (text, rects);
+            final bases = <int>[];
+            for (var i = 0; i < text.length; i++) {
+              final c = text[i];
+              if (_combining.contains(c) || c.trim().isEmpty) continue;
+              bases.add(i);
+            }
+            if (bases.isEmpty) return (text, rects);
+            final moves = <int, List<int>>{};
+            final drop = <int>{};
+            for (var i = 0; i < text.length; i++) {
+              if (!_drawnOnBase.contains(text[i])) continue;
+              final r = rects[i];
+              final cx = (r.left + r.right) / 2.0;
+              int? best;
+              var bestD = double.infinity;
+              for (final bi in bases) {
+                final br = rects[bi];
+                if ((br.top - r.top).abs() > 6.0) continue;
+                final d = cx < br.left - 0.5
+                    ? br.left - cx
+                    : (cx > br.right + 0.5 ? cx - br.right : 0.0);
+                if (d < bestD) {
+                  bestD = d;
+                  best = bi;
+                }
+              }
+              if (best == null) continue;
+              final br = rects[best];
+              if (cx < br.left - 0.5 || cx > br.right + 0.5) continue;
+              int? prev;
+              for (var j = i - 1; j >= 0; j--) {
+                final c = text[j];
+                if (_combining.contains(c) || c.trim().isEmpty) continue;
+                prev = j;
+                break;
+              }
+              if (prev == null || prev == best) continue;
+              final pr = rects[prev];
+              // Strictly inside the letter it already follows: the mark belongs there.
+              if (cx >= pr.left && cx <= pr.right) continue;
+              moves.putIfAbsent(best, () => <int>[]).add(i);
+              drop.add(i);
+            }
+            if (moves.isEmpty) return (text, rects);
+            final sb = StringBuffer();
+            final outRects = <pdfrx.PdfRect>[];
+            for (var i = 0; i < text.length; i++) {
+              if (drop.contains(i)) continue;
+              sb.write(text[i]);
+              outRects.add(rects[i]);
+              for (final m in moves[i] ?? const <int>[]) {
+                sb.write(text[m]);
+                outRects.add(rects[m]);
+              }
+            }
+            return (sb.toString(), outRects);
+          }
+
           static String despaceGuessed(String text, List<pdfrx.PdfRect> rects) {
             if (text.isEmpty || text.length != rects.length) return text;
             const mark = '\u0001';
@@ -2138,13 +2220,16 @@ jobs:
                   // A legacy-font page is Latin letters standing in for Devanagari, so
                   // the spaces in it are the word breaks of the Hindi it carries: they
                   // are never a guess and are left alone.
-                  t = isLegacyHindiText(txt.fullText)
-                      ? txt.fullText
-                      : despaceGuessed(txt.fullText, txt.charRects);
-                            if (isLegacyHindiText(t)) {
-                              final turned = legacyToUnicode(t);
-                              if (devanagariShare(turned) > 0.50) t = turned;
-                            }
+                  if (isLegacyHindiText(txt.fullText)) {
+                    t = txt.fullText;
+                  } else {
+                    final fixed = reorderDetachedMarks(txt.fullText, txt.charRects);
+                    t = despaceGuessed(fixed.$1, fixed.$2);
+                  }
+                  if (isLegacyHindiText(t)) {
+                    final turned = legacyToUnicode(t);
+                    if (devanagariShare(turned) > 0.50) t = turned;
+                  }
                 } catch (_) {
                   t = '';
                 }
