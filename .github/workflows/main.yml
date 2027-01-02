@@ -1364,6 +1364,11 @@ jobs:
             }
           }
 
+          /// What one picture of a page holds. A page can hold both scripts at once: an
+          /// English heading over Hindi text is one page, and reading it as one script
+          /// turns the other into noise.
+          enum PageScript { latin, devanagari, mixed, other }
+
           class Extracted {
             final String title;
             final List<String> pages;
@@ -1748,22 +1753,16 @@ jobs:
               var bestScript = '';
               var bestScore = 0;
 
-              // Latin first: it is the cheapest pass and most pages are Latin.
+              // Both scripts this reader expects are always tried. A page can carry
+              // both - an English heading over Hindi text - and choosing one before
+              // looking at the other read such a page as one Latin page of nonsense and
+              // lost the Hindi under it.
               final latin = await run('latin');
               final latinOwn = scriptLetters(latin, 'latin');
               best = latin;
               bestScript = 'latin';
               bestScore = latinOwn * 4 + _letters(latin);
-              if (latinOwn >= 40) {
-                lastScript = scriptName('latin');
-                return latin;
-              }
 
-              // Devanagari: ML Kit decides that the page is Devanagari and Tesseract
-              // reads it, because ML Kit drops and moves Hindi vowel signs and a word
-              // with a moved matra is a different word. ML Kit's own reading stands
-              // behind Tesseract's, so a phone where the engine cannot run reads the
-              // page exactly as it did before.
               final dev = await run('devanagari');
               final devOwn = scriptLetters(dev, 'devanagari');
               final devScore = devOwn * 4 + _letters(dev);
@@ -1772,11 +1771,26 @@ jobs:
                 bestScript = 'devanagari';
                 bestScore = devScore;
               }
-              if (devOwn >= 40) {
-                lastScript = scriptName('devanagari');
-                final t = await _tessPage(f, better: false);
-                if (t != null && scriptLetters(t, 'devanagari') >= 40) return t;
-                return dev;
+
+              // Devanagari on the page: Tesseract reads it, because ML Kit drops and
+              // moves Hindi vowel signs and a word with a moved matra is a different
+              // word. When the page carries Latin as well, Tesseract is given both models
+              // so the Latin lines come back as Latin instead of being flattened into
+              // noise. ML Kit's own reading stands behind Tesseract's, so a phone where
+              // the engine cannot run reads the page exactly as it did before.
+              switch (decideScript(latinOwn, devOwn)) {
+                case PageScript.devanagari:
+                case PageScript.mixed:
+                  lastScript = scriptName('devanagari');
+                  final t = await _tessPage(f,
+                      better: false, mixed: decideScript(latinOwn, devOwn) == PageScript.mixed);
+                  if (t != null && scriptLetters(t, 'devanagari') >= 40) return t;
+                  return dev;
+                case PageScript.latin:
+                  lastScript = scriptName('latin');
+                  return latin;
+                case PageScript.other:
+                  break; // the other scripts below get their turn
               }
 
               // The other scripts ML Kit knows, in the order of how likely each is.
@@ -1806,6 +1820,16 @@ jobs:
               return best;
             }
 
+            /// What one picture of a page holds, decided from the two quick passes over
+            /// it rather than from one of them.
+            static PageScript decideScript(int latinOwn, int devOwn) {
+              if (devOwn >= 40) {
+                return latinOwn >= 40 ? PageScript.mixed : PageScript.devanagari;
+              }
+              if (latinOwn >= 40) return PageScript.latin;
+              return PageScript.other;
+            }
+
             /// The engine's own confidence in the last page it read, 0 to 100. -1 when
             /// the last page was not read by Tesseract.
             static int lastTessConfidence = -1;
@@ -1815,8 +1839,9 @@ jobs:
             /// Nothing is thrown when the engine cannot run on this phone: the answer is
             /// null and the caller falls back to ML Kit, so a phone without the engine is
             /// never worse off than it was before it existed.
-            static Future<String?> _tessPage(File f, {required bool better}) async {
-              final r = await Tesseract.read(f.path, better: better);
+            static Future<String?> _tessPage(File f,
+                {required bool better, bool mixed = false}) async {
+              final r = await Tesseract.read(f.path, better: better, mixed: mixed);
               if (r == null) return null;
               lastTessConfidence = r.confidence;
               final t = cleanTesseract(r.text).trim();
@@ -6086,12 +6111,17 @@ jobs:
             /// Reads one picture of a page.
             ///
             /// [better] uses the large model and is several times slower, so it is only
-            /// for a page he asks for again.
-            static Future<TessRead?> read(String imagePath, {bool better = false}) async {
+            /// for a page he asks for again. [mixed] adds the English model to the Hindi
+            /// one, for a page that carries both: an English heading over Hindi text is
+            /// one page, not two, and reading it with one script turns the other into
+            /// noise.
+            static Future<TessRead?> read(String imagePath,
+                {bool better = false, bool mixed = false}) async {
               try {
                 final r = await _ch.invokeMethod<Map<Object?, Object?>>('read', {
                   'path': imagePath,
                   'model': better ? 'best' : 'fast',
+                  'lang': mixed ? 'hin+eng' : 'hin',
                 });
                 if (r == null) {
                   lastError = 'the engine gave nothing back';
@@ -7549,6 +7579,17 @@ jobs:
               expect(Extractors.scriptName('korean'), 'Korean');
             });
 
+            test('a page with both scripts is never read as one of them', () {
+              // the failure this comes from: an English heading over Hindi text, read as
+              // one Latin page, so the Hindi came back as "Reaiog Cases Reizzion)"
+              expect(Extractors.decideScript(120, 400), PageScript.mixed);
+              expect(Extractors.decideScript(120, 0), PageScript.latin);
+              expect(Extractors.decideScript(0, 400), PageScript.devanagari);
+              expect(Extractors.decideScript(3, 5), PageScript.other);
+              // a heading alone on a page of Hindi still counts as both
+              expect(Extractors.decideScript(41, 41), PageScript.mixed);
+            });
+
             test('a page read by Tesseract keeps the word breaks it got right', () {
               // Tesseract put the matra back where it belongs and kept two real words
               // apart. The ML Kit word-list join exists to put back a word ML Kit broke;
@@ -8038,6 +8079,9 @@ jobs:
                               "read" -> {
                                   val path = call.argument<String>("path")
                                   val model = call.argument<String>("model") ?: "fast"
+                                  // "hin" for a Hindi page, "hin+eng" for a page that
+                                  // carries an English heading or paragraph as well.
+                                  val lang = call.argument<String>("lang") ?: "hin"
                                   if (path == null || path.isEmpty()) {
                                       result.error("tesseract", "no picture was given", null)
                                       return@setMethodCallHandler
@@ -8048,7 +8092,7 @@ jobs:
                                   tessWork.execute {
                                       try {
                                           val started = System.currentTimeMillis()
-                                          val api = engineFor(model)
+                                          val api = engineFor(model, lang)
                                           api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
                                           api.setImage(File(path))
                                           val text = api.getUTF8Text() ?: ""
@@ -8080,19 +8124,20 @@ jobs:
                       }
               }
 
-              /** The engine for one model, kept alive between pages. */
+              /** The engine for one model and language pair, kept alive between pages. */
               @Synchronized
-              private fun engineFor(model: String): TessBaseAPI {
-                  val dataPath = modelDir(model)
+              private fun engineFor(model: String, lang: String): TessBaseAPI {
+                  val dataPath = modelDir(model, lang)
+                  val key = "$model|$lang"
                   val have = tess
-                  if (have != null && tessModel == model) return have
+                  if (have != null && tessModel == key) return have
                   try {
                       have?.recycle()
                   } catch (t: Throwable) {
                   }
                   tess = null
                   val api = TessBaseAPI()
-                  if (!api.init(dataPath, "hin")) {
+                  if (!api.init(dataPath, lang)) {
                       try {
                           api.recycle()
                       } catch (t: Throwable) {
@@ -8100,7 +8145,7 @@ jobs:
                       throw IllegalStateException("the Hindi model could not be loaded from $dataPath")
                   }
                   tess = api
-                  tessModel = model
+                  tessModel = key
                   return api
               }
 
@@ -8111,19 +8156,30 @@ jobs:
                * of the APK the first time it is used and never again after that.
                */
               @Synchronized
-              private fun modelDir(model: String): String {
+              private fun modelDir(model: String, lang: String): String {
                   val best = model == "best"
                   val root = File(filesDir, if (best) "tessdata_best" else "tessdata_fast")
                   val dir = File(root, "tessdata")
-                  val target = File(dir, "hin.traineddata")
-                  if (!target.exists() || target.length() < 100000L) {
-                      dir.mkdirs()
-                      val asset = if (best) "tessdata/hin_best.traineddata" else "tessdata/hin_fast.traineddata"
-                      assets.open(asset).use { input ->
-                          target.outputStream().use { output -> input.copyTo(output) }
-                      }
+                  dir.mkdirs()
+                  if (best) {
+                      // the large model is only used for one page at a time, in Hindi
+                      copyModel(dir, "tessdata/hin_best.traineddata", "hin.traineddata")
+                      return root.absolutePath
+                  }
+                  copyModel(dir, "tessdata/hin_fast.traineddata", "hin.traineddata")
+                  if (lang.contains("eng")) {
+                      copyModel(dir, "tessdata/eng_fast.traineddata", "eng.traineddata")
                   }
                   return root.absolutePath
+              }
+
+              /** Copies one model out of the APK the first time it is needed. */
+              private fun copyModel(dir: File, asset: String, name: String) {
+                  val target = File(dir, name)
+                  if (target.exists() && target.length() > 100000L) return
+                  assets.open(asset).use { input ->
+                      target.outputStream().use { output -> input.copyTo(output) }
+                  }
               }
 
               override fun onDestroy() {
@@ -9733,11 +9789,13 @@ jobs:
           org.gradle.internal.repository.initial.backoff=500
           GRADLEPROPS
       # Tesseract reads Hindi without moving the vowel signs, and it needs a
-      # model file to do it. Neither model is kept in this workflow: both are
-      # fetched here, the small one for ordinary pages and the large one for a
-      # page he asks to have read again. Both are Apache-2.0, from the
-      # Tesseract project, and the licence travels with them in the app.
-      - name: Fetch the Hindi Tesseract models
+      # model file to do it. None of the models is kept in this workflow: they
+      # are fetched here - the small Hindi one for ordinary pages, the large one
+      # for a page he asks to have read again, and the English one so a page
+      # that carries an English heading over Hindi text can be read in one pass
+      # instead of being flattened into one script. All three are Apache-2.0,
+      # from the Tesseract project, and the licence travels with them in the app.
+      - name: Fetch the Tesseract models
         run: |
           set -e
           D=android/app/src/main/assets/tessdata
@@ -9747,18 +9805,24 @@ jobs:
           }
           get "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/hin.traineddata" "$D/hin_fast.traineddata"
           get "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/main/hin.traineddata" "$D/hin_best.traineddata"
+          get "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata" "$D/eng_fast.traineddata"
           FAST=$(wc -c < "$D/hin_fast.traineddata")
           BEST=$(wc -c < "$D/hin_best.traineddata")
-          echo "::notice title=Tesseract models::small $FAST bytes, large $BEST bytes"
-          # A model that came back short would leave the app unable to read
-          # Hindi at all while the build still looked fine, so a wrong size
+          ENG=$(wc -c < "$D/eng_fast.traineddata")
+          echo "::notice title=Tesseract models::hindi small $FAST, hindi large $BEST, english $ENG bytes"
+          # A model that came back short would leave the app unable to read that
+          # script at all while the build still looked fine, so a wrong size
           # stops the run here instead.
           if [ "$FAST" -lt 1000000 ] || [ "$FAST" -gt 1400000 ]; then
-            echo "::error title=Tesseract models::the small model is $FAST bytes, which is not the model"
+            echo "::error title=Tesseract models::the small Hindi model is $FAST bytes, which is not the model"
             exit 1
           fi
           if [ "$BEST" -lt 11000000 ] || [ "$BEST" -gt 13000000 ]; then
-            echo "::error title=Tesseract models::the large model is $BEST bytes, which is not the model"
+            echo "::error title=Tesseract models::the large Hindi model is $BEST bytes, which is not the model"
+            exit 1
+          fi
+          if [ "$ENG" -lt 3500000 ] || [ "$ENG" -gt 5000000 ]; then
+            echo "::error title=Tesseract models::the English model is $ENG bytes, which is not the model"
             exit 1
           fi
 
