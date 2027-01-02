@@ -8858,13 +8858,6 @@ jobs:
                  }
              }
 
-             override fun onDestroy() {
-                 cancelVoice()
-                 voiceChannel?.setMethodCallHandler(null)
-                 voiceChannel = null
-                 super.onDestroy()
-             }
-
              /** The engine for one model and language pair, kept alive between pages. */
              @Synchronized
              private fun engineFor(model: String, lang: String): TessBaseAPI {
@@ -8924,6 +8917,10 @@ jobs:
              }
 
              override fun onDestroy() {
+                 // let go of the microphone and the channel with the engine
+                 cancelVoice()
+                 voiceChannel?.setMethodCallHandler(null)
+                 voiceChannel = null
                  synchronized(this) {
                      try {
                          tess?.recycle()
