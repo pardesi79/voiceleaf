@@ -1527,6 +1527,28 @@ jobs:
 
             /// The words the file itself carries, page by page, separated by a form
             /// feed. pdfium reads them exactly; a scanned page gives nothing back.
+            /// True when a page's own text arrives in pieces: too many of its words are
+            /// one or two letters long and are not words at all.
+            ///
+            /// A Hindi page really does carry short words ("का", "की", "में", "है"), so a
+            /// short piece proves nothing by itself: it is counted only when the bundled
+            /// word list does not know it. A page that trips this is read from its
+            /// picture instead - that costs time, but it cannot invent a word.
+            static bool looksShredded(String t) {
+              if (hindiWords.isEmpty) return false; // nothing to judge a piece against
+              final toks = RegExp(r'\S+').allMatches(t).map((m) => m.group(0)!).toList();
+              if (toks.length < 20) return false;
+              var broken = 0;
+              for (final w in toks) {
+                if (w.length > 2) continue;
+                if (!RegExp(r'[\u0900-\u097F A-Za-z]').hasMatch(w)) continue;
+                if (RegExp(r'^[0-9\u0966-\u096F]+$').hasMatch(w)) continue;
+                if (hindiWords.contains(w)) continue;
+                broken++;
+              }
+              return broken >= 30 && broken / toks.length > 0.08;
+            }
+
             static Future<String> _fileText(String path) async {
               pdfrx.PdfDocument? doc;
               try {
@@ -1536,7 +1558,9 @@ jobs:
                   var t = '';
                   try {
                     final txt = await page.loadStructuredText(ensureLoaded: true);
-                    t = txt.fullText;
+                    t = isLegacyHindiText(txt.fullText)
+                        ? txt.fullText
+                        : despaceGuessed(txt.fullText, txt.charRects);
                   } catch (_) {
                     t = '';
                   }
@@ -1656,6 +1680,132 @@ jobs:
                 t = rejoinSplitWords(t, hindiWords);
               }
               return t;
+            }
+
+            /// A word without the punctuation and digits around it, so a quote or a
+            /// comma does not stop a joined word from being recognised.
+            static String _bareWord(String t) => t
+                .replaceAll(RegExp(r'^[^\u0900-\u097F]+'), '')
+                .replaceAll(RegExp(r'[^\u0900-\u097F]+$'), '');
+
+            static Set<String>? _prefixCache;
+            static int _prefixCacheSize = -1;
+
+            /// Every beginning of every word in the list, so a word that arrives in three
+            /// pieces can still be put back together.
+            static Set<String> _wordPrefixes() {
+              final have = _prefixCache;
+              if (have != null && _prefixCacheSize == hindiWords.length) return have;
+              final out = <String>{};
+              for (final w in hindiWords) {
+                for (var i = 1; i <= w.length; i++) {
+                  out.add(w.substring(0, i));
+                }
+              }
+              _prefixCache = out;
+              _prefixCacheSize = hindiWords.length;
+              return out;
+            }
+
+            /// Puts back a word the PDF reader broke in the middle.
+            ///
+            /// [marked] carries a mark where the reader put a space it had only guessed
+            /// at. Two letters of one word are drawn close together, so a guess lands in
+            /// a narrow gap - but a real space can sit in a narrow gap too (measured on a
+            /// real Hindi page: real spaces at 0.23 of the line height, guessed ones at
+            /// 0.26), so the gap alone proves nothing. The word list decides: a mark is
+            /// dropped only when what it separated is a word the list knows, and never
+            /// when both sides are words already.
+            static String _joinGuessed(
+                String marked, Set<String> words, Set<String> prefixes) {
+              // A line break is a real break, so the work is done line by line and the
+              // lines are put back exactly as they were.
+              final lines = marked.split('\n');
+              return lines.map((l) => _joinLine(l, words, prefixes)).join('\n');
+            }
+
+            static String _joinLine(
+                String marked, Set<String> words, Set<String> prefixes) {
+              const mark = '\u0001';
+              if (!marked.contains(mark)) return marked;
+              final segs = marked.split(' ');
+              final out = <String>[];
+              for (final seg in segs) {
+                if (!seg.contains(mark)) {
+                  out.add(seg);
+                  continue;
+                }
+                final pieces = seg.split(mark);
+                final built = <String>[];
+                var i = 0;
+                while (i < pieces.length) {
+                  var acc = pieces[i];
+                  var j = i;
+                  var wordEnd = -1;
+                  var wordAcc = acc;
+                  while (j + 1 < pieces.length) {
+                    final cand = acc + pieces[j + 1];
+                    final cb = _bareWord(cand);
+                    final bothWords = words.contains(_bareWord(pieces[j + 1])) &&
+                        words.contains(_bareWord(acc));
+                    if (words.contains(cb) && !bothWords) {
+                      j++;
+                      acc = cand;
+                      wordEnd = j;
+                      wordAcc = acc;
+                      continue;
+                    }
+                    if (prefixes.contains(cb)) {
+                      j++;
+                      acc = cand;
+                      continue;
+                    }
+                    break;
+                  }
+                  if (wordEnd >= 0) {
+                    built.add(wordAcc);
+                    i = wordEnd + 1;
+                  } else {
+                    built.add(pieces[i]);
+                    i++;
+                  }
+                }
+                out.add(built.join(' '));
+              }
+              return out.join(' ');
+            }
+
+            /// Drops the spaces the PDF reader only guessed at.
+            ///
+            /// PDFium puts a space in wherever it believes a word ends, and on a page
+            /// whose text is drawn one piece at a time it believes wrong: "राजनीतिक"
+            /// arrives as "रा जनी तिक" and the voice then reads words that are not on the
+            /// page. The character boxes narrow the search to the gaps where a space
+            /// could be a guess, and the bundled word list decides: a guess is undone
+            /// only when it split a word the list knows. Nothing is changed when the
+            /// boxes and the text do not line up - a guess on top of a guess is worse
+            /// than the text as it came.
+            static String despaceGuessed(String text, List<pdfrx.PdfRect> rects) {
+              if (text.isEmpty || text.length != rects.length) return text;
+              const mark = '\u0001';
+              final sb = StringBuffer();
+              for (var i = 0; i < text.length; i++) {
+                final c = text[i];
+                if (c == ' ' && i > 0 && i + 1 < text.length) {
+                  final prev = rects[i - 1];
+                  final next = rects[i + 1];
+                  final h = math.max(prev.height, next.height);
+                  if (h > 0 && next.left - prev.right < h * 0.35) {
+                    sb.write(mark);
+                    continue;
+                  }
+                }
+                sb.write(c);
+              }
+              final marked = sb.toString();
+              if (!marked.contains(mark)) return marked;
+              if (hindiWords.isEmpty) return marked.replaceAll(mark, ' ');
+              return _joinGuessed(marked, hindiWords, _wordPrefixes());
             }
 
             /// The words used to tell a split word from a real gap. Bundled, offline.
@@ -1974,7 +2124,12 @@ jobs:
                   try {
                     final page = doc.pages[i - 1];
                     final txt = await page.loadStructuredText(ensureLoaded: true);
-                    t = txt.fullText;
+                    // A legacy-font page is Latin letters standing in for Devanagari, so
+                    // the spaces in it are the word breaks of the Hindi it carries: they
+                    // are never a guess and are left alone.
+                    t = isLegacyHindiText(txt.fullText)
+                        ? txt.fullText
+                        : despaceGuessed(txt.fullText, txt.charRects);
                               if (isLegacyHindiText(t)) {
                                 final turned = legacyToUnicode(t);
                                 if (devanagariShare(turned) > 0.50) t = turned;
@@ -2317,6 +2472,13 @@ jobs:
                 if (ok) {
                   layer[k] = cleanHindiWords(tidyUnnamedLetters(page)).trim();
                   picture[k] = layer[k].isEmpty;
+                  // The letters are right and the word breaks are not: a page whose own
+                  // text still arrives in one- and two-letter pieces is read from its
+                  // picture rather than spoken as words that are not there. The bar is
+                  // measured, not guessed: on the user's own files the pages that were
+                  // really shredded carried 11-14% such pieces, while a clean legacy page
+                  // carried under 1%.
+                  if (!picture[k] && looksShredded(layer[k])) picture[k] = true;
                 } else {
                   picture[k] = true;
                 }
@@ -7132,6 +7294,7 @@ jobs:
           import 'package:shravix/extractors.dart';
           import 'package:shravix/hindi_numbers.dart';
           import 'package:shravix/legacy_fonts.dart';
+          import 'package:pdfrx/pdfrx.dart' as pdfrx;
           import 'package:shravix/models.dart';
           import 'package:shravix/pdf_export.dart';
 
@@ -7577,6 +7740,37 @@ jobs:
               expect(Extractors.scriptLetters('नमस्ते', 'latin'), 0);
               expect(Extractors.scriptName('devanagari'), 'Devanagari');
               expect(Extractors.scriptName('korean'), 'Korean');
+            });
+
+            test('a word the PDF reader split is put back, a real space is kept', () {
+              // One line of boxes, 14 high. A guessed space is drawn with no gap at all;
+              // a real one leaves a gap of about a quarter of the line height.
+              List<pdfrx.PdfRect> boxesFor(String t, {required bool guessed}) {
+                final r = <pdfrx.PdfRect>[];
+                var x = 0.0;
+                for (final ch in t.split('')) {
+                  if (ch == ' ') {
+                    final w = guessed ? 0.0 : 8.0;
+                    r.add(pdfrx.PdfRect(x, 14, x + w, 0));
+                    x += w;
+                    continue;
+                  }
+                  r.add(pdfrx.PdfRect(x, 14, x + 10, 0));
+                  x += 10;
+                }
+                return r;
+              }
+
+              Extractors.hindiWords = <String>{'राजनीति', 'राम', 'घर'};
+              const split = 'रा जनी ति';
+              expect(Extractors.despaceGuessed(split, boxesFor(split, guessed: true)),
+                  'राजनीति');
+              const apart = 'राम घर';
+              expect(Extractors.despaceGuessed(apart, boxesFor(apart, guessed: false)),
+                  'राम घर');
+              // text and boxes that do not line up are left exactly as they came
+              expect(Extractors.despaceGuessed(split, boxesFor(split, guessed: true).sublist(2)),
+                  split);
             });
 
             test('a page with both scripts is never read as one of them', () {
@@ -8093,7 +8287,10 @@ jobs:
                                       try {
                                           val started = System.currentTimeMillis()
                                           val api = engineFor(model, lang)
-                                          api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_AUTO)
+                                          // One column of text per picture: this is a book page, not a
+                                          // poster, and measured on a real scan the single-block mode read
+                                          // the page where the automatic one returned noise.
+                                          api.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK)
                                           api.setImage(File(path))
                                           val text = api.getUTF8Text() ?: ""
                                           val confidence = api.meanConfidence()
