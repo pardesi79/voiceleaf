@@ -10401,6 +10401,221 @@ jobs:
            }
          }
          VOICELEAF_LIB_VOICE_NOTES_DART
+         cat > lib/voice_commands.dart <<'VOICELEAF_LIB_VOICE_COMMANDS_DART'
+         /// The commands the reader can say out loud.
+         ///
+         /// English, as asked for. The words below are the whole vocabulary: a phrase
+         /// that is not here is not understood, and the app says "I did not catch that"
+         /// rather than guessing - a wrong guess mid-book is worse than no answer.
+         enum VoiceAction {
+           nextPage,
+           previousPage,
+           stop,
+           pause,
+           resume,
+           readFromHere,
+           repeatSentence,
+           faster,
+           slower,
+           goToPage,
+         }
+
+         class VoiceCommand {
+           const VoiceCommand(this.action, [this.page = 0]);
+           final VoiceAction action;
+
+           /// The page number for [VoiceAction.goToPage], counted from 1 as a reader
+           /// counts pages.
+           final int page;
+
+           @override
+           String toString() => 'VoiceCommand($action, page: $page)';
+         }
+
+         /// Every phrase is matched on whole words after the heard text is normalised.
+         const _phrases = <String, VoiceAction>{
+           'read from here': VoiceAction.readFromHere,
+           'start from here': VoiceAction.readFromHere,
+           'read from this point': VoiceAction.readFromHere,
+           'repeat this sentence': VoiceAction.repeatSentence,
+           'repeat the sentence': VoiceAction.repeatSentence,
+           'repeat sentence': VoiceAction.repeatSentence,
+           'say that again': VoiceAction.repeatSentence,
+           'say it again': VoiceAction.repeatSentence,
+           'read that again': VoiceAction.repeatSentence,
+           'go to the next page': VoiceAction.nextPage,
+           'go to next page': VoiceAction.nextPage,
+           'next page': VoiceAction.nextPage,
+           'page down': VoiceAction.nextPage,
+           'go to the previous page': VoiceAction.previousPage,
+           'go to previous page': VoiceAction.previousPage,
+           'go back a page': VoiceAction.previousPage,
+           'previous page': VoiceAction.previousPage,
+           'last page': VoiceAction.previousPage,
+           'page up': VoiceAction.previousPage,
+           'stop reading': VoiceAction.stop,
+           'stop': VoiceAction.stop,
+           'pause reading': VoiceAction.pause,
+           'pause': VoiceAction.pause,
+           'resume reading': VoiceAction.resume,
+           'resume': VoiceAction.resume,
+           'continue reading': VoiceAction.resume,
+           'continue': VoiceAction.resume,
+           'carry on': VoiceAction.resume,
+           'read faster': VoiceAction.faster,
+           'speed up': VoiceAction.faster,
+           'faster': VoiceAction.faster,
+           'read slower': VoiceAction.slower,
+           'slow down': VoiceAction.slower,
+           'slower': VoiceAction.slower,
+         };
+
+         /// Page numbers a reader may say as words: "page twenty three" = 23.
+         const _numberWords = <String, int>{
+           'zero': 0, 'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
+           'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10,
+           'eleven': 11, 'twelve': 12, 'thirteen': 13, 'fourteen': 14, 'fifteen': 15,
+           'sixteen': 16, 'seventeen': 17, 'eighteen': 18, 'nineteen': 19,
+           'twenty': 20, 'thirty': 30, 'forty': 40, 'fifty': 50, 'sixty': 60,
+           'seventy': 70, 'eighty': 80, 'ninety': 90,
+         };
+
+         /// Lower case, letters and digits, single spaces: a recogniser's punctuation
+         /// and casing cannot be trusted.
+         String _normalise(String heard) => heard
+             .toLowerCase()
+             .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
+             .trim()
+             .replaceAll(RegExp(r'\s+'), ' ');
+
+         /// The page number in the words, or 0 when there is none.
+         int _pageNumber(List<String> words) {
+           for (var i = 0; i < words.length; i++) {
+             final w = words[i];
+             final direct = int.tryParse(w);
+             if (direct != null && direct > 0) return direct;
+             final tens = _numberWords[w];
+             if (tens == null) continue;
+             // "twenty three" is one number, not twenty and three
+             if (tens >= 20 && i + 1 < words.length) {
+               final unit = _numberWords[words[i + 1]];
+               if (unit != null && unit < 10) return tens + unit;
+             }
+             if (tens > 0) return tens;
+           }
+           return 0;
+         }
+
+         /// What the reader said, or null when it is not one of the commands.
+         VoiceCommand? parseVoiceCommand(String heard) {
+           final said = _normalise(heard);
+           if (said.isEmpty) return null;
+
+           // "go to page N" is decided by the number, so it comes before the phrases.
+           final words = said.split(' ');
+           final wantsPage = said.startsWith('go to page ') ||
+               said.startsWith('goto page ') ||
+               said.startsWith('open page ') ||
+               said.startsWith('page ') ||
+               said.startsWith('go to ') ||
+               said.startsWith('jump to page ');
+           if (wantsPage) {
+             final n = _pageNumber(words);
+             if (n > 0) return VoiceCommand(VoiceAction.goToPage, n);
+           }
+
+           // Longest phrase first: "read from here" must not be read as "read".
+           final byLength = _phrases.keys.toList()
+             ..sort((a, b) => b.length.compareTo(a.length));
+           for (final phrase in byLength) {
+             if (said == phrase || said.startsWith('$phrase ') ||
+                 said.endsWith(' $phrase') || said.contains(' $phrase ')) {
+               return VoiceCommand(_phrases[phrase]!);
+             }
+           }
+           return null;
+         }
+
+         /// What the app says when it heard something that is not a command.
+         const voiceNotCaught = 'I did not catch that';
+
+         /// Said when the phone has no offline English model and internet voice is off.
+         const voiceNeedsDownload =
+             'Voice commands need a one-time internet download. '
+             'Connect once, or turn on internet voice in Settings.';
+
+         /// Said when the microphone was refused.
+         const voiceNoMicrophone = 'Voice commands need the microphone. '
+             'Turn it on for Shravix in Android settings.';
+         VOICELEAF_LIB_VOICE_COMMANDS_DART
+
+         cat > lib/voice_service.dart <<'VOICELEAF_LIB_VOICE_SERVICE_DART'
+         import 'package:flutter/services.dart';
+
+         /// What one listen produced.
+         class VoiceResult {
+           const VoiceResult({this.heard = '', this.error = ''});
+
+           /// What the phone understood, as words.
+           final String heard;
+
+           /// Why nothing was heard: 'no_offline' (no English model on the phone and
+           /// internet voice off), 'no_microphone', 'nothing' (no words caught),
+           /// 'busy', 'unsupported' (no recogniser on this phone).
+           final String error;
+
+           bool get ok => heard.trim().isNotEmpty;
+         }
+
+         /// The phone's own recogniser, through Android's SpeechRecognizer. No model
+         /// ships with the app: it listens offline first, and only the reader's own
+         /// switch can let it go to the internet.
+         class VoiceService {
+           VoiceService._();
+
+           static const _channel = MethodChannel('shravix/voice');
+           static bool _busy = false;
+
+           /// Whether this phone has a recogniser at all.
+           static Future<bool> available() async {
+             try {
+               return await _channel.invokeMethod<bool>('available') ?? false;
+             } catch (_) {
+               return false;
+             }
+           }
+
+           /// Listens once. [online] is the reader's switch: false keeps it on the
+           /// phone (EXTRA_PREFER_OFFLINE), true lets it use the internet.
+           static Future<VoiceResult> listenOnce({required bool online}) async {
+             if (_busy) return const VoiceResult(error: 'busy');
+             _busy = true;
+             try {
+               final r = await _channel.invokeMethod<Map<Object?, Object?>>(
+                   'listen', <String, Object?>{'online': online});
+               final heard = (r?['heard'] as String?) ?? '';
+               final error = (r?['error'] as String?) ?? '';
+               if (heard.trim().isNotEmpty) return VoiceResult(heard: heard);
+               return VoiceResult(error: error.isEmpty ? 'nothing' : error);
+             } on PlatformException catch (e) {
+               return VoiceResult(error: e.code);
+             } on MissingPluginException {
+               return const VoiceResult(error: 'unsupported');
+             } catch (_) {
+               return const VoiceResult(error: 'unsupported');
+             } finally {
+               _busy = false;
+             }
+           }
+
+           /// Stops a listen that is still going, so the microphone is let go.
+           static Future<void> cancel() async {
+             try {
+               await _channel.invokeMethod<void>('cancel');
+             } catch (_) {}
+           }
+         }
+         VOICELEAF_LIB_VOICE_SERVICE_DART
 
       # The workflow file cannot carry the full word list: GitHub refuses a
       # workflow over 500 KB. What is written above is the fallback. This step
