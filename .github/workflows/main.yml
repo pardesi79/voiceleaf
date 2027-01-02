@@ -5053,10 +5053,6 @@ jobs:
                     MaterialPageRoute(builder: (_) => const PreferencesPage()));
                 if (mounted) setState(() {});
               }),
-              // Only while the switch is off: one tap here turns internet voice on and
-              // listens again, so a phone without an offline model is one tap to fix.
-              if (!prefs.flag('voiceOnline'))
-                MenuEntry(Icons.wifi, 'Turn On Internet Voice', _turnOnInternetVoice),
             ]);
           }
 
@@ -5579,15 +5575,6 @@ jobs:
             if (_fingers < 2) _holdTimer?.cancel();
           }
 
-          /// Internet voice on, then the same command again: the reader does not have
-          /// to find the Preferences switch to make a command work once.
-          Future<void> _turnOnInternetVoice() async {
-            await prefs.setFlag('voiceOnline', true);
-            if (!mounted) return;
-            setState(() {});
-            await _voiceCommand();
-          }
-
           Future<void> _voiceCommand() async {
             if (_listening) return;
             _listening = true;
@@ -5595,7 +5582,8 @@ jobs:
             final wasPlaying = playing;
             if (wasPlaying) await _pause();
             Sounds.play('listen');
-            final r = await VoiceService.listenOnce(online: prefs.flag('voiceOnline'));
+            // Voice never goes to the internet: the phone's own recogniser only.
+            final r = await VoiceService.listenOnce(online: false);
             Sounds.play('listen_off');
             _listening = false;
             if (!mounted) return;
@@ -5604,9 +5592,7 @@ jobs:
               // not work" can say what Android actually answered.
               final code = r.codeText.isEmpty ? '' : ' (${r.codeText})';
               if (r.error == 'no_offline') {
-                _say(prefs.flag('voiceOnline')
-                    ? '$voiceNeedsDownload$code'
-                    : '$voiceOfflineUnavailable$code');
+                _say('$voiceOfflineUnavailable$code');
               } else if (r.error == 'no_microphone') {
                 _say('$voiceNoMicrophone$code');
               } else if (r.error == 'unsupported') {
@@ -8888,11 +8874,6 @@ jobs:
                         // or a network error, which looks exactly like "no internet".
                         // With the reader's internet switch on, try once over the
                         // internet before reporting a failure.
-                        if (!voiceTryingOnline && voiceWantedOnline && offlineWorthy(error)) {
-                            voiceTryingOnline = true
-                            beginListening()
-                            return
-                        }
                         finishVoice("", voiceErrorName(error), error)
                     }
                     override fun onResults(results: Bundle?) {
@@ -8915,8 +8896,10 @@ jobs:
                     RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200
                 )
                 intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 600)
+                // Always the on-phone recogniser: a voice command must work with no
+                // network at all, so the internet is never asked for.
                 if (Build.VERSION.SDK_INT >= 23) {
-                    intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !voiceTryingOnline)
+                    intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 }
                 try {
                     rec.startListening(intent)
