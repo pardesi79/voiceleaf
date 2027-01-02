@@ -5608,11 +5608,12 @@ jobs:
            final wasPlaying = playing;
            if (wasPlaying) await _pause();
            Sounds.play('listen');
-           // Voice never goes to the internet: the phone's own recogniser only.
            // The book's own language: a Hindi book is listened for in Hindi, because
-           // that is what the reader speaks into the microphone.
+           // that is what the reader speaks into the microphone. The internet is only
+           // a fallback the reader has to turn on: the phone is always tried first.
            final lang = prefs.str('lang') ?? detectTtsLang(text) ?? 'hi-IN';
-           final r = await VoiceService.listenOnce(online: false, language: lang);
+           final r = await VoiceService.listenOnce(
+               online: prefs.flag('voiceOnline'), language: lang);
            Sounds.play('listen_off');
            _listening = false;
            if (!mounted) return;
@@ -5627,7 +5628,7 @@ jobs:
              } else if (r.error == 'unsupported') {
                _say('Voice commands are not available on this phone.$code');
              } else if (r.error == 'network') {
-               _say('$voiceNoNetwork$code');
+               _say(voiceNoNetworkFor(voiceLanguageName(lang), r.codeText));
              } else if (r.error != 'busy') {
                _say('$voiceNotCaught$code');
              }
@@ -8967,6 +8968,15 @@ jobs:
                        // or a network error, which looks exactly like "no internet".
                        // With the reader's internet switch on, try once over the
                        // internet before reporting a failure.
+                       // A phone with no offline model answers LANGUAGE_NOT_SUPPORTED
+                       // or a network error, which looks exactly like "no internet".
+                       // The order is: the phone first, and only when the reader has
+                       // turned internet voice on, one retry over the internet.
+                       if (!voiceTryingOnline && voiceWantedOnline && offlineWorthy(error)) {
+                           voiceTryingOnline = true
+                           beginListening()
+                           return
+                       }
                        finishVoice("", voiceErrorName(error), error)
                    }
                    override fun onResults(results: Bundle?) {
@@ -8990,10 +9000,10 @@ jobs:
                    RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200
                )
                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 600)
-               // Always the on-phone recogniser: a voice command must work with no
-               // network at all, so the internet is never asked for.
+               // The phone's own model first, whatever the switch says; the retry
+               // above is the only thing that ever asks the internet.
                if (Build.VERSION.SDK_INT >= 23) {
-                   intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                   intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !voiceTryingOnline)
                }
                try {
                    rec.startListening(intent)
@@ -10851,9 +10861,17 @@ jobs:
          return tag;
        }
 
-       /// Said when the internet voice could not reach its service.
-       const voiceNoNetwork = 'The voice service could not be reached. '
-           'Check the internet, then try again.';
+       /// Said when the phone could not listen and the internet retry failed too. It
+       /// still names the language, the phone's own code and the settings button, so
+       /// the reader is never left with the platform's bare "could not fetch" line.
+       String voiceNoNetworkFor(String language, String code) {
+         final lang = language.isEmpty ? 'the book\'s language' : language;
+         final said = code.isEmpty ? '' : ' The phone said $code.';
+         return 'Voice commands listen for $lang. Neither the phone nor the internet '
+             'could start listening.$said '
+             'There is a button in the reading settings menu called '
+             'Open Voice Input Settings: it opens the phone\'s voice input settings.';
+       }
 
        /// Said when the microphone was refused.
        const voiceNoMicrophone = 'Voice commands need the microphone. '
